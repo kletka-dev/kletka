@@ -14,7 +14,7 @@ use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kletka_types::{MAX_SNAPSHOTS_PER_VM, VmSpec, VmStatus};
-use kube::api::{DeleteParams, Patch, PatchParams, PostParams};
+use kube::api::{DeleteParams, ListParams, Patch, PatchParams, PostParams};
 use kube::core::dynamic::DynamicObject;
 use kube::discovery::ApiResource;
 use kube::runtime::{WatchStreamExt, watcher};
@@ -34,6 +34,7 @@ pub use kletka_types::GUEST_REF_ANNOTATION;
 pub const ORPHANED_ANNOTATION: &str = "kletka.dev/orphaned";
 const TUN_RESOURCE: &str = "kletka.dev/tun";
 const AGENT_PORT: i32 = 8081;
+pub const SCHEDULING_SWEEP_INTERVAL_SECS: u64 = 60;
 
 fn agent_url(addr: &str, path: &str) -> String {
     format!("http://{addr}:{AGENT_PORT}{path}")
@@ -588,23 +589,7 @@ pub fn pod_vm_status(pod: &Pod) -> Option<VmStatus> {
             })
         }
         "Succeeded" | "Failed" => Some(VmStatus::Failed),
-        "Pending" => {
-            let unschedulable = status
-                .conditions
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .any(|c| {
-                    c.type_ == "PodScheduled"
-                        && c.status == "False"
-                        && c.reason.as_deref() == Some("Unschedulable")
-                });
-            Some(if unschedulable {
-                VmStatus::Failed
-            } else {
-                VmStatus::Pending
-            })
-        }
+        "Pending" => Some(VmStatus::Pending),
         _ => None,
     }
 }
@@ -635,6 +620,26 @@ pub fn sweep_candidate(status: &str, created_at: i64, now: i64) -> bool {
         "pending" => now.saturating_sub(created_at) >= PENDING_SWEEP_GRACE_SECS,
         _ => false,
     }
+}
+
+pub fn unschedulable_since(pod: &Pod) -> Option<i64> {
+    let status = pod.status.as_ref()?;
+    let condition = status
+        .conditions
+        .as_deref()?
+        .iter()
+        .find(|c| {
+            c.type_ == "PodScheduled"
+                && c.status == "False"
+                && c.reason.as_deref() == Some("Unschedulable")
+        })?;
+    Some(
+        condition
+            .last_transition_time
+            .as_ref()
+            .map(|t| t.0.as_second())
+            .or_else(|| pod.creation_timestamp().map(|t| t.0.as_second()))?,
+    )
 }
 
 fn vm_id_of(pod: &Pod) -> Option<Uuid> {
@@ -1454,12 +1459,21 @@ impl K8sProvisioner {
         let mut stream = Box::pin(stream);
         tracing::info!(namespace = %self.config.namespace, selector = %selector, "vm pod observer running");
         let mut init_batch: Vec<(Uuid, String)> = Vec::new();
+        let mut tick = tokio::time::interval(Duration::from_secs(SCHEDULING_SWEEP_INTERVAL_SECS));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         use kube::runtime::watcher::Event;
-        while let Some(event) = futures_util::StreamExt::next(&mut stream).await {
-            let event = match event {
-                Ok(event) => event,
-                Err(err) => {
-                    tracing::warn!(%err, "vm pod watcher error");
+        loop {
+            let event = tokio::select! {
+                event = futures_util::StreamExt::next(&mut stream) => match event {
+                    Some(Ok(event)) => event,
+                    Some(Err(err)) => {
+                        tracing::warn!(%err, "vm pod watcher error");
+                        continue;
+                    }
+                    None => break,
+                },
+                _ = tick.tick() => {
+                    self.sweep_unschedulable(&db).await;
                     continue;
                 }
             };
@@ -1648,6 +1662,30 @@ impl K8sProvisioner {
                     tracing::warn!(vm = %vm_id, %err, "startup sweep: pod lookup failed");
                 }
             }
+        }
+    }
+
+    async fn sweep_unschedulable(&self, db: &sqlx::AnyPool) {
+        let selector = format!("{COMPONENT_LABEL}={COMPONENT_VM}");
+        let pods = match self.pods().list(&ListParams::default().labels(&selector)).await {
+            Ok(pods) => pods,
+            Err(err) => {
+                tracing::warn!(%err, "scheduling sweep: pod list failed");
+                return;
+            }
+        };
+        let now = crate::db::now();
+        for pod in pods.items {
+            let Some(vm_id) = vm_id_of(&pod) else {
+                continue;
+            };
+            let Some(since) = unschedulable_since(&pod) else {
+                continue;
+            };
+            if now.saturating_sub(since) < PENDING_SWEEP_GRACE_SECS {
+                continue;
+            }
+            mark_failed(db, &vm_id, "pod unschedulable").await;
         }
     }
 }
@@ -1985,19 +2023,64 @@ mod tests {
                 "reason": "Unschedulable"
             }]
         }));
-        assert_eq!(pod_vm_status(&unschedulable), Some(VmStatus::Failed));
-
-        let not_yet_scheduled = pod_from_json(serde_json::json!({
-            "phase": "Pending",
-            "conditions": [{ "type": "PodScheduled", "status": "False" }]
-        }));
-        assert_eq!(pod_vm_status(&not_yet_scheduled), Some(VmStatus::Pending));
+        assert_eq!(pod_vm_status(&unschedulable), Some(VmStatus::Pending));
 
         let dead = pod_from_json(serde_json::json!({ "phase": "Failed" }));
         assert_eq!(pod_vm_status(&dead), Some(VmStatus::Failed));
 
         let bare = pod_from_json(serde_json::json!({}));
         assert_eq!(pod_vm_status(&bare), None);
+    }
+
+    #[test]
+    fn unschedulable_since_prefers_the_condition_and_falls_back_to_the_pod_start() {
+        let scheduled = pod_from_json(serde_json::json!({
+            "phase": "Pending",
+            "conditions": [{ "type": "PodScheduled", "status": "True" }]
+        }));
+        assert_eq!(unschedulable_since(&scheduled), None);
+
+        let retrying = pod_from_json(serde_json::json!({
+            "phase": "Pending",
+            "conditions": [{ "type": "PodScheduled", "status": "False" }]
+        }));
+        assert_eq!(unschedulable_since(&retrying), None);
+
+        let stuck: Pod = serde_json::from_value(serde_json::json!({
+            "metadata": {
+                "name": "vm-x",
+                "labels": { COMPONENT_LABEL: "vm", VM_ID_LABEL: Uuid::new_v4().to_string() }
+            },
+            "status": {
+                "phase": "Pending",
+                "conditions": [{
+                    "type": "PodScheduled",
+                    "status": "False",
+                    "reason": "Unschedulable",
+                    "lastTransitionTime": "2026-01-01T00:00:00Z"
+                }]
+            }
+        }))
+        .unwrap();
+        assert_eq!(unschedulable_since(&stuck), Some(1_767_225_600));
+
+        let no_transition: Pod = serde_json::from_value(serde_json::json!({
+            "metadata": {
+                "name": "vm-x",
+                "creationTimestamp": "2026-01-02T00:00:00Z",
+                "labels": { COMPONENT_LABEL: "vm", VM_ID_LABEL: Uuid::new_v4().to_string() }
+            },
+            "status": {
+                "phase": "Pending",
+                "conditions": [{
+                    "type": "PodScheduled",
+                    "status": "False",
+                    "reason": "Unschedulable"
+                }]
+            }
+        }))
+        .unwrap();
+        assert_eq!(unschedulable_since(&no_transition), Some(1_767_312_000));
     }
 
     #[test]
