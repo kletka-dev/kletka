@@ -156,7 +156,7 @@ async fn run_clone(state: AppState, job: CloneJob) {
     match copy_disk(&state, &job).await {
         Ok(copied) => {
             let finalized = crate::db::query(
-                "UPDATE vms SET status = 'stopped' WHERE id = ? AND status = 'cloning'",
+                "UPDATE vms SET status = 'stopped', desired_state = 'stopped' WHERE id = ? AND status = 'cloning'",
             )
             .bind(job.dest_id.to_string())
             .execute(&state.db)

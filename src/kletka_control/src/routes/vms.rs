@@ -564,15 +564,26 @@ pub(crate) async fn stop_vm_with(
     let db = state.db.clone();
     let state = state.clone();
     tokio::spawn(async move {
+        crate::db::query("UPDATE vms SET desired_state = 'stopped' WHERE id = ?")
+            .bind(vm_id.to_string())
+            .execute(&state.db)
+            .await?;
         if was_running {
-            state.provisioner.stop_guest(&vm_id).await?;
+            if let Err(err) = state.provisioner.stop_guest(&vm_id).await {
+                tracing::warn!(
+                    vm = %vm_id,
+                    err = %kletka_types::error_chain(&err),
+                    "graceful stop failed; the pod will be deleted instead"
+                );
+            }
             crate::db::query("UPDATE vms SET status = 'stopped' WHERE id = ?")
                 .bind(vm_id.to_string())
                 .execute(&state.db)
                 .await?;
         } else if was_starting {
             crate::db::query(
-                "UPDATE vms SET status = 'stopped' WHERE id = ? AND status = 'pending'",
+                "UPDATE vms SET status = 'stopped', desired_state = 'stopped' \
+                 WHERE id = ? AND status = 'pending'",
             )
             .bind(vm_id.to_string())
             .execute(&state.db)
@@ -830,7 +841,8 @@ pub async fn rebase(
 
     state.provisioner.validate_rebase(&vm_id, &image).await?;
     let reserved = crate::db::query(
-        "UPDATE vms SET image = ?, status = 'rebasing' WHERE id = ? AND status IN ('stopped', 'failed')",
+        "UPDATE vms SET image = ?, status = 'rebasing', desired_state = 'running' \
+         WHERE id = ? AND status IN ('stopped', 'failed')",
     )
         .bind(&image)
         .bind(vm_id.to_string())

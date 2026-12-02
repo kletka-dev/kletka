@@ -604,6 +604,13 @@ pub fn transition(current: VmStatus, observed: VmStatus) -> Option<VmStatus> {
     }
 }
 
+pub fn converge(current: VmStatus, observed: VmStatus, desired_state: &str) -> Option<VmStatus> {
+    if desired_state == "stopped" {
+        return (observed == VmStatus::Failed).then_some(VmStatus::Stopped);
+    }
+    transition(current, observed)
+}
+
 pub const PENDING_SWEEP_GRACE_SECS: i64 = 15 * 60;
 
 pub fn sweep_candidate(status: &str, created_at: i64, now: i64) -> bool {
@@ -1456,7 +1463,15 @@ impl K8sProvisioner {
                 Event::Apply(pod) => self.apply_pod(&db, &pod).await,
                 Event::Delete(pod) => {
                     if let Some(vm_id) = vm_id_of(&pod) {
-                        mark_failed(&db, &vm_id, "pod deleted").await;
+                        if !settle_stopped(
+                            &db,
+                            &vm_id,
+                            "pod deleted while the vm was meant to be stopped",
+                        )
+                        .await
+                        {
+                            mark_failed(&db, &vm_id, "pod deleted").await;
+                        }
                     }
                 }
             }
@@ -1470,8 +1485,8 @@ impl K8sProvisioner {
         let Some(observed) = pod_vm_status(pod) else {
             return;
         };
-        let row: Option<(String,)> =
-            match crate::db::query_as("SELECT status FROM vms WHERE id = ?")
+        let row: Option<(String, String)> =
+            match crate::db::query_as("SELECT status, desired_state FROM vms WHERE id = ?")
                 .bind(vm_id.to_string())
                 .fetch_optional(db)
                 .await
@@ -1482,10 +1497,13 @@ impl K8sProvisioner {
                     return;
                 }
             };
-        let Some(current) = row.and_then(|(status,)| VmStatus::parse(&status)) else {
+        let Some((status, desired_state)) = row else {
             return;
         };
-        let Some(next) = transition(current, observed) else {
+        let Some(current) = VmStatus::parse(&status) else {
+            return;
+        };
+        let Some(next) = converge(current, observed, &desired_state) else {
             return;
         };
         let result = crate::db::query("UPDATE vms SET status = ? WHERE id = ?")
@@ -1573,8 +1591,8 @@ impl K8sProvisioner {
     }
 
     async fn sweep_rows_without_pods(&self, db: &sqlx::AnyPool, batch: &[(Uuid, String)]) {
-        let rows: Vec<(String, String, i64)> = match crate::db::query_as(
-            "SELECT id, status, created_at FROM vms \
+        let rows: Vec<(String, String, String, i64)> = match crate::db::query_as(
+            "SELECT id, status, desired_state, created_at FROM vms \
              WHERE status IN ('running', 'pending', 'rebasing')",
         )
         .fetch_all(db)
@@ -1588,7 +1606,7 @@ impl K8sProvisioner {
         };
         let seen: std::collections::HashSet<Uuid> = batch.iter().map(|(id, _)| *id).collect();
         let now = crate::db::now();
-        for (id, status, created_at) in rows {
+        for (id, status, desired_state, created_at) in rows {
             let Ok(vm_id) = id.parse::<Uuid>() else {
                 tracing::warn!(%id, "startup sweep: corrupt vm id");
                 continue;
@@ -1599,7 +1617,16 @@ impl K8sProvisioner {
             match self.pods().get(&pod_name(&vm_id)).await {
                 Ok(pod) => self.apply_pod(db, &pod).await,
                 Err(err) if is_not_found(&err) => {
-                    mark_failed(db, &vm_id, "pod missing after control-plane restart").await;
+                    if desired_state == "stopped" {
+                        settle_stopped(
+                            db,
+                            &vm_id,
+                            "pod missing while the vm was meant to be stopped",
+                        )
+                        .await;
+                    } else {
+                        mark_failed(db, &vm_id, "pod missing after control-plane restart").await;
+                    }
                 }
                 Err(err) => {
                     tracing::warn!(vm = %vm_id, %err, "startup sweep: pod lookup failed");
@@ -1636,8 +1663,8 @@ async fn fail_stale_clones(db: &sqlx::AnyPool) {
 
 async fn mark_failed(db: &sqlx::AnyPool, vm_id: &Uuid, why: &'static str) {
     match crate::db::query(
-        "UPDATE vms SET status = 'failed' WHERE id = ? AND status NOT IN \
-         ('failed', 'rebasing', 'stopped')",
+        "UPDATE vms SET status = 'failed' WHERE id = ? AND desired_state != 'stopped' \
+         AND status NOT IN ('failed', 'rebasing', 'stopped')",
     )
     .bind(vm_id.to_string())
     .execute(db)
@@ -1649,6 +1676,27 @@ async fn mark_failed(db: &sqlx::AnyPool, vm_id: &Uuid, why: &'static str) {
         }
         Ok(_) => {}
         Err(err) => tracing::warn!(vm = %vm_id, %err, "failed-status update error"),
+    }
+}
+
+async fn settle_stopped(db: &sqlx::AnyPool, vm_id: &Uuid, why: &'static str) -> bool {
+    match crate::db::query(
+        "UPDATE vms SET status = 'stopped' WHERE id = ? AND desired_state = 'stopped' \
+         AND status NOT IN ('stopped', 'failed')",
+    )
+    .bind(vm_id.to_string())
+    .execute(db)
+    .await
+    {
+        Ok(result) if result.rows_affected() > 0 => {
+            tracing::info!(vm = %vm_id, why, "vm settled to stopped per its desired state");
+            true
+        }
+        Ok(_) => false,
+        Err(err) => {
+            tracing::warn!(vm = %vm_id, %err, "stopped-status update error");
+            false
+        }
     }
 }
 
@@ -1946,6 +1994,46 @@ mod tests {
         );
         assert_eq!(transition(VmStatus::Failed, VmStatus::Failed), None);
         assert_eq!(transition(VmStatus::Stopped, VmStatus::Failed), None);
+    }
+
+    #[test]
+    fn desired_stopped_treats_pod_exit_as_a_stop() {
+        assert_eq!(
+            converge(VmStatus::Running, VmStatus::Failed, "stopped"),
+            Some(VmStatus::Stopped)
+        );
+        assert_eq!(
+            converge(VmStatus::Pending, VmStatus::Failed, "stopped"),
+            Some(VmStatus::Stopped)
+        );
+        assert_eq!(
+            converge(VmStatus::Stopped, VmStatus::Failed, "stopped"),
+            Some(VmStatus::Stopped)
+        );
+        assert_eq!(
+            converge(VmStatus::Stopped, VmStatus::Running, "stopped"),
+            None
+        );
+        assert_eq!(
+            converge(VmStatus::Running, VmStatus::Running, "stopped"),
+            None
+        );
+    }
+
+    #[test]
+    fn desired_running_keeps_the_observed_transition_table() {
+        assert_eq!(
+            converge(VmStatus::Running, VmStatus::Failed, "running"),
+            Some(VmStatus::Failed)
+        );
+        assert_eq!(
+            converge(VmStatus::Stopped, VmStatus::Running, "running"),
+            Some(VmStatus::Running)
+        );
+        assert_eq!(
+            converge(VmStatus::Running, VmStatus::Stopped, "running"),
+            Some(VmStatus::Stopped)
+        );
     }
 
     #[test]

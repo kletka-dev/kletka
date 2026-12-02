@@ -48,18 +48,19 @@
       {% endif %}
     </nav>
     <div class="mt-auto hidden md:block">
+<!--
       <div class="px-4 pb-4">
         <div class="flavor aspect-[4/3] rounded-lg border border-[#161d23]">
           <img src="/assets/flavor/sidebar.png" alt="" onerror="this.remove()">
         </div>
-        <p class="mt-3 text-xs leading-relaxed text-slate-600">Small machines.<br>Bigger dreams.</p>
       </div>
+-->
       <div class="border-t border-[#161d23] p-4">
         <form method="post" action="/ns/switch" class="space-y-2">
           <label for="ns-switch" class="block text-[10px] uppercase tracking-[0.14em] text-slate-600">Namespace</label>
           <select id="ns-switch" name="namespace" onchange="this.form.submit()" class="field py-1.5 text-xs">
             {% for opt in nav.options %}
-            <option value="{{ opt.id }}"{% if opt.current %} selected{% endif %}>{{ opt.name }} · {{ opt.role }}</option>
+            <option value="{{ opt.id }}"{% if opt.current %} selected{% endif %}>{{ opt.name }} ({{ opt.role }})</option>
             {% endfor %}
           </select>
           <noscript><button type="submit" class="text-xs text-slate-500 underline">Switch</button></noscript>
@@ -75,7 +76,7 @@
         <label for="ns-switch-mobile" class="shrink-0 text-[10px] uppercase tracking-[0.14em] text-slate-600">Namespace</label>
         <select id="ns-switch-mobile" name="namespace" onchange="this.form.submit()" class="field min-w-0 flex-1 py-1.5 text-xs">
           {% for opt in nav.options %}
-          <option value="{{ opt.id }}"{% if opt.current %} selected{% endif %}>{{ opt.name }} · {{ opt.role }}</option>
+          <option value="{{ opt.id }}"{% if opt.current %} selected{% endif %}>{{ opt.name }} ({{ opt.role }})</option>
           {% endfor %}
         </select>
       </form>

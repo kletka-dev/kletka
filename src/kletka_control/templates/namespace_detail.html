@@ -175,7 +175,6 @@
     {% if !ns.personal %}
     <form method="post" action="/namespaces/{{ ns.id }}/delete" onsubmit="return confirm('Delete namespace {{ ns.name }}? This cannot be undone.')">
       <button type="submit" class="btn btn-danger">Delete namespace</button>
-      <span class="ml-2 text-xs text-slate-400">Destroy its VMs first.</span>
     </form>
     {% endif %}
   </section>

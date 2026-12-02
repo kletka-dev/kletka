@@ -84,7 +84,8 @@ pub async fn claim_start(
     let mut tx = db.begin().await?;
     check_in(&mut tx, namespace, vcpu, mem_mib, false).await?;
     let updated = crate::db::query(
-        "UPDATE vms SET status = 'pending' WHERE id = ? AND status IN ('stopped', 'failed')",
+        "UPDATE vms SET status = 'pending', desired_state = 'running' \
+         WHERE id = ? AND status IN ('stopped', 'failed')",
     )
     .bind(vm_id.to_string())
     .execute(&mut *tx)
