@@ -408,26 +408,45 @@ impl Ctx {
     }
 
     async fn resolve(&self, name: Option<String>) -> CliResult<Vm> {
-        if let Some(key) = name {
-            return self.client.show(&key).await.map_err(|err| {
-                if err.is_not_found() {
-                    CliError::new(format!("no VM named '{key}'"))
-                        .kind(ErrorKind::NotFound)
-                        .hint("see your VMs with `kletka list`")
-                } else {
-                    err
-                }
-            });
+        let mut vms = self.client.list().await?;
+        if let Some(namespace) = self.client.namespace() {
+            vms.retain(|vm| vm.namespace.as_deref() == Some(namespace));
         }
 
-        let mut vms = self.client.list().await?;
+        if let Some(key) = name {
+            if let Some(vm) = vms.iter().find(|vm| vm.id.to_string() == key) {
+                return Ok(vm.clone());
+            }
+            let by_name: Vec<&Vm> = vms.iter().filter(|vm| vm.name == key).collect();
+            return match by_name.as_slice() {
+                [vm] => Ok((*vm).clone()),
+                [] => Err(CliError::new(format!("no VM named '{key}'"))
+                    .kind(ErrorKind::NotFound)
+                    .hint("see your VMs with `kletka list`")),
+                _ => Err(
+                    CliError::new(format!("several VMs are named '{key}'"))
+                        .hint("pick one with `-N <namespace>`"),
+                ),
+            };
+        }
+
         match vms.len() {
             0 => Err(CliError::new("you have no VMs").hint("create one with `kletka create`")),
             _ if !std::io::stdin().is_terminal() => {
                 Err(CliError::new("no VM given").hint("choose one with `-n <name>`"))
             }
             _ => {
-                let names: Vec<String> = vms.iter().map(|vm| vm.name.clone()).collect();
+                let shared = vms
+                    .iter()
+                    .filter_map(|vm| vm.namespace.as_deref())
+                    .collect::<std::collections::BTreeSet<_>>();
+                let names: Vec<String> = vms
+                    .iter()
+                    .map(|vm| match (shared.len() > 1, vm.namespace.as_deref()) {
+                        (true, Some(namespace)) => format!("{} ({namespace})", vm.name),
+                        _ => vm.name.clone(),
+                    })
+                    .collect();
                 let picked = inquire::Select::new("Select a VM", names)
                     .raw_prompt()
                     .map_err(prompt_error)?;
@@ -443,6 +462,9 @@ impl Ctx {
 
     async fn list(&self, state: Option<VmStateFilter>) -> CliResult<ExitCode> {
         let mut vms = self.client.list().await?;
+        if let Some(namespace) = self.client.namespace() {
+            vms.retain(|vm| vm.namespace.as_deref() == Some(namespace));
+        }
         if let Some(state) = state {
             vms.retain(|vm| state.matches(&vm.status));
         }
@@ -871,7 +893,7 @@ fn render_quota(account: &AccountInfo) -> String {
         }
     };
     format!(
-        "{:<9} {}\n{:<9} {}\n{:<9} {} of {} used\n{:<9} {} of {} used\n{:<9} {} of {} used\n",
+        "{:<9} {}\n{:<9} {}\n{:<9} {} of {} used\n{:<9} {} of {} used\n{:<9} {} of {} used\n{:<9} {} of {} used\n",
         "ACCOUNT",
         account.email,
         "NAMESPACE",
@@ -885,6 +907,9 @@ fn render_quota(account: &AccountInfo) -> String {
         "MEMORY",
         mib(account.usage.mem_mib),
         mib(account.quotas.max_mem_mib),
+        "DISK",
+        mib(account.usage.disk_mib),
+        mib(account.quotas.max_disk_mib),
     )
 }
 
@@ -900,8 +925,8 @@ fn describe_idle_timeout(vm: &Vm) -> String {
 
 fn render_vms(vms: &[Vm]) -> String {
     let mut table = format!(
-        "{:<20} {:<10} {:<12} {:<6} {:<8} {:<8} {:<6} {}\n",
-        "NAME", "STATE", "IMAGE", "VCPU", "MEM", "DISK", "IDLE", "ID"
+        "{:<20} {:<14} {:<10} {:<12} {:<6} {:<8} {:<8} {}\n",
+        "NAME", "NAMESPACE", "STATE", "IMAGE", "VCPU", "MEM", "DISK", "IDLE"
     );
     for vm in vms {
         let disk = match vm.disk_mib {
@@ -910,15 +935,15 @@ fn render_vms(vms: &[Vm]) -> String {
         };
         let idle = describe_idle_timeout(vm);
         table.push_str(&format!(
-            "{:<20} {:<10} {:<12} {:<6} {:<8} {:<8} {:<6} {}\n",
+            "{:<20} {:<14} {:<10} {:<12} {:<6} {:<8} {:<8} {}\n",
             vm.name,
+            vm.namespace.as_deref().unwrap_or("-"),
             vm.status.as_str(),
             vm.image,
             vm.vcpu,
             format!("{}M", vm.memory_mib),
             disk,
-            idle,
-            vm.id
+            idle
         ));
     }
     table
@@ -945,6 +970,7 @@ mod tests {
         Vm {
             id: uuid::Uuid::new_v4(),
             name: name.into(),
+            namespace: Some("acme".into()),
             image: "default".into(),
             vcpu: 2,
             memory_mib: 512,
@@ -960,14 +986,18 @@ mod tests {
 
     #[test]
     fn vm_table_renders_rows() {
-        let table = render_vms(&[
-            vm("calm-fox", VmStatus::Running),
-            vm("bold-ox", VmStatus::Stopped),
-        ]);
+        let calm = vm("calm-fox", VmStatus::Running);
+        let bold = vm("bold-ox", VmStatus::Stopped);
+        let table = render_vms(&[calm.clone(), bold.clone()]);
         assert!(table.starts_with("NAME"));
         assert!(table.contains("calm-fox") && table.contains("running"));
         assert!(table.contains("bold-ox") && table.contains("stopped"));
         assert!(table.contains("512M") && table.contains("2.0G"));
+        assert!(table.contains("NAMESPACE") && table.contains("acme"));
+        assert!(
+            !table.contains(&calm.id.to_string()) && !table.contains(&bold.id.to_string()),
+            "the UUID column is gone: {table}"
+        );
         assert_eq!(table.lines().count(), 3);
     }
 
@@ -1007,7 +1037,6 @@ mod tests {
         assert!(incomparable.contains("upgrade the older"), "{incomparable}");
     }
 
-    #[test]
     #[test]
     fn oauth_choice_respects_flags_and_enabled_methods() {
         let methods = |password: bool, oauth: &[&str]| kletka_types::AuthMethods {
@@ -1080,11 +1109,13 @@ mod tests {
                 max_vms: 5,
                 max_vcpu: 8,
                 max_mem_mib: 8192,
+                max_disk_mib: 30720,
             },
             usage: kletka_types::UsageInfo {
                 vms: 2,
                 vcpu: 4,
                 mem_mib: 4096,
+                disk_mib: 10240,
             },
             namespace: Some("acme".into()),
             platform_admin: false,
@@ -1101,9 +1132,11 @@ mod tests {
                 vms: 0,
                 vcpu: 0,
                 mem_mib: 0,
+                disk_mib: 0,
             },
             ..account
         };
         assert!(render_quota(&zeroed).contains("MEMORY    0M of 8.0G used"));
+        assert!(render_quota(&zeroed).contains("DISK      0M of 30.0G used"));
     }
 }

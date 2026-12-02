@@ -186,7 +186,7 @@ async fn vm_rows_lifecycle_and_quota_claims_over_postgres() {
     assert_eq!(body["vcpu"].as_u64(), Some(4));
     assert_eq!(body["status"], "stopped");
 
-    quota::claim_start(&state.db, &owner_id, &vm_id, 4, 4096)
+    quota::claim_start(&state.db, &owner_id, &vm_id, 4, 4096, 0)
         .await
         .unwrap();
 
@@ -442,7 +442,7 @@ async fn namespaces_members_and_quotas_over_postgres() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let ns_uuid: Uuid = ns_id.parse().unwrap();
-    let err = quota::claim_start(&state.db, &ns_uuid, &Uuid::new_v4(), 1, 64)
+    let err = quota::claim_start(&state.db, &ns_uuid, &Uuid::new_v4(), 1, 64, 0)
         .await
         .unwrap_err();
     assert_eq!(err.status, StatusCode::PAYMENT_REQUIRED, "{err}");

@@ -26,10 +26,12 @@
       <thead>
         <tr class="border-b border-[#1c2429] text-left text-xs uppercase tracking-wider text-slate-500">
           <th class="py-1 pr-2">Email</th>
+          <th class="py-1 pr-2">Status</th>
           <th class="py-1 pr-2">Platform admin</th>
           <th class="py-1 pr-2">Namespaces owned</th>
           <th class="py-1 pr-2">Namespace allowance</th>
-          <th class="py-1">Personal namespace</th>
+          <th class="py-1 pr-2">Personal namespace</th>
+          <th class="py-1">Delete</th>
         </tr>
       </thead>
       <tbody>
@@ -37,8 +39,19 @@
         <tr class="border-b border-[#1c2429] align-top text-slate-300 last:border-0">
           <td class="py-1 pr-2">{{ u.email }}</td>
           <td class="py-1 pr-2 whitespace-nowrap">
+            {% if u.status == "pending" %}
+            <form class="inline" method="post" action="/admin/users/{{ u.id }}">
+              <input type="hidden" name="status" value="active">
+              <span class="rounded-full border border-[#5a4a1f] bg-[#1a1408] px-2 py-0.5 text-[11px] text-[#ffd66e]">pending</span>
+              <button class="ml-1 text-[#4ade80] hover:underline" type="submit" onclick="return confirm('Approve {{ u.email }}?')">approve</button>
+            </form>
+            {% else %}
+            <span class="text-slate-500">active</span>
+            {% endif %}
+          </td>
+          <td class="py-1 pr-2 whitespace-nowrap">
             {% if u.via_config %}
-            yes <span class="text-xs text-slate-400">(config)</span>
+            <span class="text-xs text-slate-400">(via config)</span>
             {% else %}
             <form class="inline" method="post" action="/admin/users/{{ u.id }}">
               {% if u.platform_admin %}
@@ -58,7 +71,14 @@
               <button class="text-slate-400 hover:underline" type="submit">set</button>
             </form>
           </td>
-          <td class="py-1"><a class="underline" href="/namespaces/{{ u.id }}">quota &amp; members</a></td>
+          <td class="py-1 pr-2"><a class="underline" href="/namespaces/{{ u.id }}">quota &amp; members</a></td>
+          <td class="py-1">
+            {% if !u.is_self %}
+            <form class="inline" method="post" action="/admin/users/{{ u.id }}/delete">
+              <button class="text-[#ff6b6e] hover:underline" type="submit" onclick="return confirm('Delete {{ u.email }}? This removes their personal namespace, tokens and memberships.')">delete</button>
+            </form>
+            {% endif %}
+          </td>
         </tr>
         {% endfor %}
       </tbody>
@@ -71,6 +91,7 @@
       <thead>
         <tr class="border-b border-[#1c2429] text-left text-xs uppercase tracking-wider text-slate-500">
           <th class="py-1 pr-2">Name</th>
+          <th class="py-1 pr-2">Owner</th>
           <th class="py-1 pr-2">Members</th>
           <th class="py-1 pr-2">Usage</th>
         </tr>
@@ -81,6 +102,9 @@
           <td class="py-1 pr-2">
             <a class="underline font-medium" href="/namespaces/{{ ns.id }}">{{ ns.name }}</a>
             {% if ns.personal %}<span class="ml-1 rounded-full border border-[#1c2429] bg-[#141c23] px-2 py-0.5 text-[11px] text-slate-300">personal</span>{% endif %}
+          </td>
+          <td class="py-1 pr-2">
+            {% if !ns.owner.is_empty() %}{{ ns.owner }}{% else %}<span class="text-slate-500">—</span>{% endif %}
           </td>
           <td class="py-1 pr-2">{{ ns.members }}</td>
           <td class="py-1 pr-2 text-slate-400">{{ ns.usage }}</td>

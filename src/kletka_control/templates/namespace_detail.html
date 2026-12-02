@@ -35,6 +35,7 @@
       <div><dt class="text-xs text-slate-400">VMs</dt><dd>{{ usage.vms }} / {{ quotas.max_vms }}</dd></div>
       <div><dt class="text-xs text-slate-400">vCPU (running)</dt><dd>{{ usage.vcpu }} / {{ quotas.max_vcpu }}</dd></div>
       <div><dt class="text-xs text-slate-400">Memory (running)</dt><dd>{{ usage.mem_mib }} / {{ quotas.max_mem_mib }} MiB</dd></div>
+      <div><dt class="text-xs text-slate-400">Disk (running)</dt><dd>{{ usage.disk_mib }} / {{ quotas.max_disk_mib }} MiB</dd></div>
       <div><dt class="text-xs text-slate-400">Created</dt><dd>{{ ns.created }}</dd></div>
     </dl>
   </section>
@@ -92,7 +93,6 @@
       </div>
       <button type="submit" class="btn btn-danger">Add</button>
     </form>
-    <p class="mt-2 text-xs text-slate-400">The person needs a kletka account first.</p>
     {% endif %}
     {% if ns.personal %}
     <p class="mt-2 text-xs text-slate-400">Personal namespaces can't be shared. Create a namespace to work with others.</p>
@@ -100,9 +100,9 @@
     <details class="mt-4 text-xs text-slate-400">
       <summary class="cursor-pointer">What can each role do?</summary>
       <ul class="list-disc ml-5 mt-1 space-y-0.5">
-        <li><b>member</b>: create, use, start and stop any VM in the namespace; destroy VMs they created.</li>
-        <li><b>admin</b>: everything a member can, plus destroy any VM, add and remove members and admins, and read the namespace activity log.</li>
-        <li><b>owner</b>: everything an admin can, plus grant or revoke ownership, rename and delete the namespace.</li>
+        <li><b>member</b>: manage VMs</li>
+        <li><b>admin</b>: manage namespace user access</li>
+        <li><b>owner</b>: manage namespace</li>
       </ul>
     </details>
   </section>
@@ -123,6 +123,10 @@
       <div>
         <label class="mb-1 block text-xs text-slate-400">Max memory MiB</label>
         <input name="max_mem_mib" value="{{ quotas.max_mem_mib }}" inputmode="numeric" class="field w-28">
+      </div>
+      <div>
+        <label class="mb-1 block text-xs text-slate-400">Max disk MiB</label>
+        <input name="max_disk_mib" value="{{ quotas.max_disk_mib }}" inputmode="numeric" class="field w-28">
       </div>
       <button type="submit" class="btn btn-danger">Save quota</button>
       <button type="submit" name="reset" value="1" class="btn btn-ghost">Reset to defaults</button>
@@ -168,7 +172,7 @@
     <form method="post" action="/namespaces/{{ ns.id }}/rename" class="flex flex-wrap gap-2 items-end">
       <div>
         <label class="mb-1 block text-xs text-slate-400" for="rename">Rename</label>
-        <input id="rename" name="name" value="{{ ns.name }}" required maxlength="32" pattern="[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?" class="field w-48">
+        <input id="rename" name="name" value="{{ ns.name }}" required maxlength="32" pattern="[a-z0-9]([a-z0-9\-]{0,30}[a-z0-9])?" class="field w-48">
       </div>
       <button type="submit" class="btn btn-ghost">Rename</button>
     </form>

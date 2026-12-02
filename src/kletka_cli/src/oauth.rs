@@ -53,6 +53,12 @@ pub async fn sign_in(url: &str, provider: &str, no_browser: bool) -> CliResult<O
                         CliError::new("sign-in completed without a token")
                     });
                 }
+                if poll.status == "awaiting_approval" {
+                    return Err(CliError::new(
+                        "account created; a platform admin must approve it before you can sign in",
+                    )
+                    .hint("run `kletka login` again after the account has been approved"));
+                }
                 if poll.status == "expired" {
                     return Err(CliError::new(
                         "the sign-in attempt expired; run `kletka login` again",

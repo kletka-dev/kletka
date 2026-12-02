@@ -58,6 +58,8 @@ pub async fn create(
     Json(req): Json<CreateSnapshotRequest>,
 ) -> ApiResult<Json<SnapshotInfo>> {
     let vm = find_vm(&state.db, &user, &id).await?;
+    let name = req.name.trim();
+    kletka_types::validate_snapshot_name(name).map_err(ApiError::bad_request)?;
     let vm_id = vm.uuid()?;
     state
         .provisioner
@@ -68,7 +70,7 @@ pub async fn create(
         &vm,
         SnapshotRequest {
             op: SnapshotOp::Create,
-            name: Some(req.name.clone()),
+            name: Some(name.to_string()),
             memory: req.memory,
         },
     )
@@ -83,7 +85,7 @@ pub async fn create(
         &state.db,
         Event::user(user.user_id, "snapshot.create", &meta)
             .for_vm(&vm)
-            .detail(serde_json::json!({ "snapshot": req.name })),
+            .detail(serde_json::json!({ "snapshot": name })),
     )
     .await;
     Ok(Json(snapshot))

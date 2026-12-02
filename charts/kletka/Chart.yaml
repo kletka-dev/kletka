@@ -3,8 +3,8 @@ name: kletka
 description: >-
   Hosted Firecracker microVM sandboxes on Kubernetes
 type: application
-version: 0.0.3
-appVersion: "v0.0.3"
+version: 0.0.4
+appVersion: "v0.0.4"
 kubeVersion: ">=1.33.0-0"
 home: https://github.com/kletka-dev/kletka
 sources:

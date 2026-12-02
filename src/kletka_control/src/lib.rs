@@ -91,6 +91,10 @@ pub fn router(state: AppState) -> Router {
             "/admin/users/{id}",
             post(routes::web_namespaces::admin_user_update),
         )
+        .route(
+            "/admin/users/{id}/delete",
+            post(routes::web_namespaces::admin_user_delete),
+        )
         .route("/assets/{*path}", get(assets))
         .route("/v1/auth/signup", post(routes::auth::signup))
         .route("/v1/auth/login", post(routes::auth::login))
@@ -138,7 +142,9 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/users/{id}/audit", get(routes::admin::user_audit))
         .route(
             "/v1/users/{id}",
-            get(routes::admin::show_user).patch(routes::admin::update_user),
+            get(routes::admin::show_user)
+                .patch(routes::admin::update_user)
+                .delete(routes::admin::delete_user),
         )
         .route("/v1/users/{id}/quota", patch(routes::admin::set_quota))
         .route(
@@ -325,6 +331,109 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["user_id"].as_str(), Some(user_id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn new_users_await_platform_admin_approval_when_enabled() {
+        let (state, _guard) = test_state().await;
+        let mut auth = (*state.auth).clone();
+        auth.require_approval = true;
+        let mut namespaces = (*state.namespaces).clone();
+        namespaces.platform_admins = vec!["boss@example.com".into()];
+        let state = crate::state::AppState {
+            auth: std::sync::Arc::new(auth),
+            namespaces: std::sync::Arc::new(namespaces),
+            ..state
+        };
+        let app = router(state.clone());
+
+        let (status, body) = call(
+            app.clone(),
+            json_req(
+                "POST",
+                "/v1/auth/signup",
+                None,
+                serde_json::json!({"email": "pending@example.com", "password": TEST_PASSWORD}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("platform admin"),
+            "{body}"
+        );
+
+        let (status, body) = call(
+            app.clone(),
+            json_req(
+                "POST",
+                "/v1/auth/login",
+                None,
+                serde_json::json!({"email": "pending@example.com", "password": TEST_PASSWORD}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("platform admin"),
+            "{body}"
+        );
+
+        let (user_id,): (String,) =
+            crate::db::query_as("SELECT id FROM users WHERE email = 'pending@example.com'")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+
+        let (status, body) = call(
+            app.clone(),
+            json_req(
+                "PATCH",
+                &format!("/v1/users/{user_id}"),
+                None,
+                serde_json::json!({"status": "nonsense"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+        let request = Request::builder()
+            .method("PATCH")
+            .uri(format!("/v1/users/{user_id}"))
+            .header("content-type", "application/json")
+            .header("x-admin-token", "test-admin")
+            .body(Body::from(
+                serde_json::json!({"status": "active"}).to_string(),
+            ))
+            .unwrap();
+        let (status, body) = call(app.clone(), request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "active");
+
+        let (status, _) = call(
+            app.clone(),
+            json_req(
+                "POST",
+                "/v1/auth/login",
+                None,
+                serde_json::json!({"email": "pending@example.com", "password": TEST_PASSWORD}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, body) = call(
+            app,
+            json_req(
+                "POST",
+                "/v1/auth/signup",
+                None,
+                serde_json::json!({"email": "boss@example.com", "password": TEST_PASSWORD}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body["token"].as_str().unwrap_or_default().is_empty());
     }
 
     #[tokio::test]
@@ -522,6 +631,10 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let (status, _) = call(app.clone(), resize(serde_json::json!({"memory_mib": 64}))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, body) =
+            call(app.clone(), resize(serde_json::json!({"disk_mib": 30721}))).await;
+        assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("disk"), "{body}");
 
         let (_, log) = call(
             app,

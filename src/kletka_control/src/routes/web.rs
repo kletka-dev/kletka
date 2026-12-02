@@ -93,6 +93,7 @@ struct RegisterPage {
     error: Option<String>,
     password: bool,
     providers: Vec<ProviderButton>,
+    require_approval: bool,
 }
 
 pub(crate) struct ProviderButton {
@@ -125,6 +126,33 @@ struct VmsPage {
     failed_count: usize,
     stopped_count: usize,
     default_image: String,
+    images: Vec<kletka_types::ImageInfo>,
+    default_in_images: bool,
+}
+
+pub(crate) async fn list_images(state: &AppState) -> Vec<kletka_types::ImageInfo> {
+    let mut images = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    if let Some(entries) = state.provisioner.runtime_guest_images().await {
+        for (name, reference) in entries {
+            seen.insert(name.clone());
+            images.push(kletka_types::ImageInfo {
+                name,
+                reference,
+                source: "builder".to_string(),
+            });
+        }
+    }
+    for (name, reference) in &state.provisioner.config.guest_images {
+        if seen.insert(name.clone()) {
+            images.push(kletka_types::ImageInfo {
+                name: name.clone(),
+                reference: reference.clone(),
+                source: "pin".to_string(),
+            });
+        }
+    }
+    images
 }
 
 fn status_counts(vms: &[VmView]) -> (usize, usize, usize, usize) {
@@ -293,6 +321,9 @@ async fn vms_page_error(
 ) -> Response {
     let vms = list_own(state, user).await;
     let (running_count, pending_count, failed_count, stopped_count) = status_counts(&vms);
+    let default_image = state.provisioner.config.default_image.clone();
+    let images = list_images(state).await;
+    let default_in_images = images.iter().any(|image| image.name == default_image);
     render(VmsPage {
         nav: nav_for(state, user).await,
         vms,
@@ -302,7 +333,9 @@ async fn vms_page_error(
         pending_count,
         failed_count,
         stopped_count,
-        default_image: state.provisioner.config.default_image.clone(),
+        default_image,
+        images,
+        default_in_images,
     })
 }
 
@@ -310,8 +343,15 @@ async fn usage_line(state: &AppState, user: &crate::auth::UserContext) -> Option
     let quotas = crate::quota::quotas(&state.db, &user.ns.id).await.ok()?;
     let usage = crate::quota::usage(&state.db, &user.ns.id).await.ok()?;
     Some(format!(
-        "{}/{} VMs · {}/{} vCPU · {}/{} MiB",
-        usage.vms, quotas.max_vms, usage.vcpu, quotas.max_vcpu, usage.mem_mib, quotas.max_mem_mib
+        "{}/{} VMs · {}/{} vCPU · {}/{} MiB · {}/{} MiB disk",
+        usage.vms,
+        quotas.max_vms,
+        usage.vcpu,
+        quotas.max_vcpu,
+        usage.mem_mib,
+        quotas.max_mem_mib,
+        usage.disk_mib,
+        quotas.max_disk_mib
     ))
 }
 
@@ -348,6 +388,7 @@ pub async fn register_page(State(state): State<AppState>) -> Response {
         error: None,
         password: state.auth.password,
         providers: provider_buttons(&state),
+        require_approval: state.auth.require_approval,
     })
 }
 
@@ -429,21 +470,32 @@ pub async fn register_submit(
             error: Some("email/password sign-up is disabled; use one of the buttons below".into()),
             password: false,
             providers: provider_buttons(&state),
+            require_approval: state.auth.require_approval,
         });
     }
     let email = form.email.unwrap_or_default();
     let password = form.password.unwrap_or_default();
-    let session =
-        match credentials::signup(&state.db, &email, Some(&password), &meta, Some("web")).await {
-            Ok(session) => session,
-            Err(err) => {
-                return render(RegisterPage {
-                    error: Some(err.to_string()),
-                    password: true,
-                    providers: provider_buttons(&state),
-                });
-            }
-        };
+    let needs_approval = crate::routes::auth::needs_approval(&state, &email);
+    let session = match credentials::signup(
+        &state.db,
+        &email,
+        Some(&password),
+        &meta,
+        Some("web"),
+        needs_approval,
+    )
+    .await
+    {
+        Ok(session) => session,
+        Err(err) => {
+            return render(RegisterPage {
+                error: Some(err.to_string()),
+                password: true,
+                providers: provider_buttons(&state),
+                require_approval: state.auth.require_approval,
+            });
+        }
+    };
     login_success(&headers, &session.token)
 }
 
@@ -468,6 +520,9 @@ pub async fn vms_page(State(state): State<AppState>, headers: HeaderMap) -> Resp
     let usage = usage_line(&state, &user).await;
     let vms = list_own(&state, &user).await;
     let (running_count, pending_count, failed_count, stopped_count) = status_counts(&vms);
+    let default_image = state.provisioner.config.default_image.clone();
+    let images = list_images(&state).await;
+    let default_in_images = images.iter().any(|image| image.name == default_image);
     render(VmsPage {
         nav: nav_for(&state, &user).await,
         vms,
@@ -477,7 +532,9 @@ pub async fn vms_page(State(state): State<AppState>, headers: HeaderMap) -> Resp
         pending_count,
         failed_count,
         stopped_count,
-        default_image: state.provisioner.config.default_image.clone(),
+        default_image,
+        images,
+        default_in_images,
     })
 }
 

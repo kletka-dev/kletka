@@ -19,6 +19,7 @@ use kletka_types::{NamespaceRole as Role, QuotaInfo, UpdateUserRequest, UsageInf
 struct NamespaceView {
     id: String,
     name: String,
+    owner: String,
     personal: bool,
     role: String,
     members: usize,
@@ -28,8 +29,15 @@ struct NamespaceView {
 
 fn usage_text(usage: &UsageInfo, quotas: &QuotaInfo) -> String {
     format!(
-        "{}/{} VMs · {}/{} vCPU · {}/{} MiB",
-        usage.vms, quotas.max_vms, usage.vcpu, quotas.max_vcpu, usage.mem_mib, quotas.max_mem_mib
+        "{}/{} VMs · {}/{} vCPU · {}/{} MiB · {}/{} MiB disk",
+        usage.vms,
+        quotas.max_vms,
+        usage.vcpu,
+        quotas.max_vcpu,
+        usage.mem_mib,
+        quotas.max_mem_mib,
+        usage.disk_mib,
+        quotas.max_disk_mib
     )
 }
 
@@ -38,6 +46,10 @@ async fn namespace_view(state: &AppState, row: &NamespaceRow, role: Option<Role>
     NamespaceView {
         id: row.id.clone(),
         name: row.name.clone(),
+        owner: namespaces::owner_emails(&state.db, row)
+            .await
+            .unwrap_or_default()
+            .join(", "),
         personal: row.personal(),
         role: role.map_or_else(|| "platform admin".to_string(), |role| role.to_string()),
         members: info.as_ref().map_or(0, |info| info.members),
@@ -94,6 +106,8 @@ struct UserView {
     via_config: bool,
     owned: usize,
     max_namespaces: String,
+    status: String,
+    is_self: bool,
 }
 
 #[derive(Template)]
@@ -250,6 +264,7 @@ async fn detail_page(
             vms: 0,
             vcpu: 0,
             mem_mib: 0,
+            disk_mib: 0,
         });
     let can_manage = access.role >= Role::Admin;
     let is_owner = access.role == Role::Owner;
@@ -456,6 +471,7 @@ pub struct QuotaForm {
     pub max_vms: Option<String>,
     pub max_vcpu: Option<String>,
     pub max_mem_mib: Option<String>,
+    pub max_disk_mib: Option<String>,
     pub reset: Option<String>,
 }
 
@@ -491,6 +507,7 @@ pub async fn namespace_quota(
                 max_vms: number(form.max_vms.as_deref(), "max VMs")?,
                 max_vcpu: number(form.max_vcpu.as_deref(), "max vCPU")?,
                 max_mem_mib: number(form.max_mem_mib.as_deref(), "max memory")?,
+                max_disk_mib: number(form.max_disk_mib.as_deref(), "max disk")?,
             })
         };
         ops::set_quota_op(&state, &admin, &meta, &row, limits)
@@ -513,6 +530,8 @@ async fn admin_page(state: &AppState, user: &UserContext, error: Option<String>)
             platform_admin: u.platform_admin,
             owned: u.namespaces_owned,
             max_namespaces: u.max_namespaces.map(|n| n.to_string()).unwrap_or_default(),
+            status: u.status,
+            is_self: u.user_id == user.user_id,
         })
         .collect();
     let mut all = Vec::new();
@@ -538,8 +557,8 @@ async fn admin_page(state: &AppState, user: &UserContext, error: Option<String>)
             CreationPolicy::PlatformAdmins => 0,
         },
         default_quota: format!(
-            "{} VMs · {} vCPU · {} MiB",
-            defaults.max_vms, defaults.max_vcpu, defaults.max_mem_mib
+            "{} VMs · {} vCPU · {} MiB · {} MiB disk",
+            defaults.max_vms, defaults.max_vcpu, defaults.max_mem_mib, defaults.max_disk_mib
         ),
         error,
     })
@@ -559,6 +578,7 @@ pub async fn admin_index(State(state): State<AppState>, headers: HeaderMap) -> R
 pub struct UserForm {
     pub platform_admin: Option<String>,
     pub max_namespaces: Option<String>,
+    pub status: Option<String>,
 }
 
 pub async fn admin_user_update(
@@ -594,11 +614,40 @@ pub async fn admin_user_update(
                 ApiError::bad_request("the namespace allowance must be a whole number or blank")
             })?)),
         };
+        let status = match form.status.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(raw) => Some(raw.to_string()),
+        };
         let req = UpdateUserRequest {
             platform_admin,
             max_namespaces,
+            status,
         };
         admin::apply_user_update(&state, &admin, &meta, target, &req).await
+    }
+    .await;
+    match result {
+        Ok(()) => redirect_or_hx(&headers, "/admin"),
+        Err(err) => admin_page(&state, &user, Some(err.message)).await,
+    }
+}
+
+pub async fn admin_user_delete(
+    State(state): State<AppState>,
+    meta: RequestMeta,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+) -> Response {
+    let Some(user) = web_user(&state, &headers).await else {
+        return login();
+    };
+    if !user.platform_admin {
+        return Redirect::to("/vms").into_response();
+    }
+    let admin = AdminCaller::User(user.identity());
+    let result = async {
+        let (target, _) = namespaces::user_by_key(&state.db, &target).await?;
+        admin::apply_user_delete(&state, &admin, &meta, target).await
     }
     .await;
     match result {
@@ -616,6 +665,7 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::state::NamespaceSettings;
+    use crate::testing::{call, json_req};
 
     struct Page {
         status: StatusCode,
@@ -757,7 +807,9 @@ mod tests {
         assert_eq!(page.location.as_deref(), Some("/vms"));
         let page = send(&app, "GET", "/admin", &boss, "").await;
         assert_eq!(page.status, StatusCode::OK);
-        assert!(page.text.contains("owner@example.com") && page.text.contains("(config)"));
+        assert!(
+            page.text.contains("owner@example.com") && page.text.contains("(via config)")
+        );
 
         let owner_id: (String,) =
             crate::db::query_as("SELECT id FROM users WHERE email = 'owner@example.com'")
@@ -781,7 +833,7 @@ mod tests {
             "POST",
             &format!("{detail}/quota"),
             &boss,
-            "max_vms=3&max_vcpu=4&max_mem_mib=4096",
+            "max_vms=3&max_vcpu=4&max_mem_mib=4096&max_disk_mib=20480",
         )
         .await;
         assert!(page.status.is_redirection(), "{}", page.text);
@@ -795,7 +847,7 @@ mod tests {
             "POST",
             &format!("{detail}/quota"),
             &owner,
-            "max_vms=99&max_vcpu=1&max_mem_mib=1",
+            "max_vms=99&max_vcpu=1&max_mem_mib=1&max_disk_mib=1",
         )
         .await;
         assert_eq!(page.status, StatusCode::FORBIDDEN);
@@ -807,5 +859,105 @@ mod tests {
             page.text.contains("Create VM in mate"),
             "a dead namespace cookie falls back to personal"
         );
+    }
+
+    #[tokio::test]
+    async fn admin_panel_shows_owners_and_deletes_users() {
+        let (mut state, _guard) = crate::testing::test_state().await;
+        state.namespaces = std::sync::Arc::new(NamespaceSettings {
+            platform_admins: vec!["boss@example.com".into()],
+            ..NamespaceSettings::default()
+        });
+        let app = crate::router(state.clone());
+        let owner = register(&app, "owner@example.com").await;
+        register(&app, "mate@example.com").await;
+        let boss = register(&app, "boss@example.com").await;
+
+        let page = send(&app, "POST", "/namespaces", &owner, "name=team").await;
+        assert!(page.status.is_redirection(), "{}", page.text);
+
+        let page = send(&app, "GET", "/admin", &boss, "").await;
+        assert_eq!(page.status, StatusCode::OK);
+        let namespaces = &page.text[page.text.find("All namespaces").unwrap()..];
+        assert!(
+            namespaces.contains("owner@example.com"),
+            "the owner column lists the owning user"
+        );
+
+        let user_id = |email: &'static str| {
+            let state = state.clone();
+            async move {
+                let (id,): (String,) =
+                    crate::db::query_as("SELECT id FROM users WHERE email = ?")
+                        .bind(email)
+                        .fetch_one(&state.db)
+                        .await
+                        .unwrap();
+                id
+            }
+        };
+        let owner_id = user_id("owner@example.com").await;
+        let mate_id = user_id("mate@example.com").await;
+        let boss_id = user_id("boss@example.com").await;
+
+        let page = send(
+            &app,
+            "POST",
+            &format!("/admin/users/{boss_id}/delete"),
+            &boss,
+            "",
+        )
+        .await;
+        assert!(
+            page.text.contains("cannot delete your own account"),
+            "{}",
+            page.text
+        );
+
+        let page = send(
+            &app,
+            "POST",
+            &format!("/admin/users/{owner_id}/delete"),
+            &boss,
+            "",
+        )
+        .await;
+        assert!(
+            page.text.contains("only owner"),
+            "{}",
+            page.text
+        );
+
+        let page = send(
+            &app,
+            "POST",
+            &format!("/admin/users/{mate_id}/delete"),
+            &boss,
+            "",
+        )
+        .await;
+        assert_eq!(page.location.as_deref(), Some("/admin"));
+        let page = send(&app, "GET", "/admin", &boss, "").await;
+        assert!(!page.text.contains("mate@example.com"), "{}", page.text);
+        let (left,): (i64,) = crate::db::query_as(
+            "SELECT COUNT(*) FROM namespaces WHERE personal_user_id = ?",
+        )
+        .bind(&mate_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(left, 0, "the personal namespace cascades away");
+
+        let (status, body) = call(
+            app,
+            json_req(
+                "POST",
+                "/v1/auth/login",
+                None,
+                serde_json::json!({"email": "mate@example.com", "password": "test-password-123"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     }
 }

@@ -21,6 +21,10 @@ fn password_enabled(state: &AppState) -> ApiResult<()> {
     ))
 }
 
+pub(crate) fn needs_approval(state: &AppState, email: &str) -> bool {
+    state.auth.require_approval && !state.namespaces.is_configured_admin(email)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct AuthRequest {
     pub email: String,
@@ -33,10 +37,17 @@ pub async fn signup(
     Json(req): Json<AuthRequest>,
 ) -> ApiResult<Json<AuthResponse>> {
     password_enabled(&state)?;
-    credentials::signup(&state.db, &req.email, req.password.as_deref(), &meta, None)
-        .await
-        .map(Json)
-        .map_err(ApiError::from)
+    credentials::signup(
+        &state.db,
+        &req.email,
+        req.password.as_deref(),
+        &meta,
+        None,
+        needs_approval(&state, &req.email),
+    )
+    .await
+    .map(Json)
+    .map_err(ApiError::from)
 }
 
 pub async fn login(

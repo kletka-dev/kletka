@@ -588,7 +588,23 @@ pub fn pod_vm_status(pod: &Pod) -> Option<VmStatus> {
             })
         }
         "Succeeded" | "Failed" => Some(VmStatus::Failed),
-        "Pending" => Some(VmStatus::Pending),
+        "Pending" => {
+            let unschedulable = status
+                .conditions
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|c| {
+                    c.type_ == "PodScheduled"
+                        && c.status == "False"
+                        && c.reason.as_deref() == Some("Unschedulable")
+                });
+            Some(if unschedulable {
+                VmStatus::Failed
+            } else {
+                VmStatus::Pending
+            })
+        }
         _ => None,
     }
 }
@@ -1954,6 +1970,28 @@ mod tests {
 
         let scheduling = pod_from_json(serde_json::json!({ "phase": "Pending" }));
         assert_eq!(pod_vm_status(&scheduling), Some(VmStatus::Pending));
+
+        let scheduled = pod_from_json(serde_json::json!({
+            "phase": "Pending",
+            "conditions": [{ "type": "PodScheduled", "status": "True" }]
+        }));
+        assert_eq!(pod_vm_status(&scheduled), Some(VmStatus::Pending));
+
+        let unschedulable = pod_from_json(serde_json::json!({
+            "phase": "Pending",
+            "conditions": [{
+                "type": "PodScheduled",
+                "status": "False",
+                "reason": "Unschedulable"
+            }]
+        }));
+        assert_eq!(pod_vm_status(&unschedulable), Some(VmStatus::Failed));
+
+        let not_yet_scheduled = pod_from_json(serde_json::json!({
+            "phase": "Pending",
+            "conditions": [{ "type": "PodScheduled", "status": "False" }]
+        }));
+        assert_eq!(pod_vm_status(&not_yet_scheduled), Some(VmStatus::Pending));
 
         let dead = pod_from_json(serde_json::json!({ "phase": "Failed" }));
         assert_eq!(pod_vm_status(&dead), Some(VmStatus::Failed));

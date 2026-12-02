@@ -86,19 +86,29 @@ impl Identity {
         db: &sqlx::AnyPool,
         selector: Option<&str>,
     ) -> ApiResult<UserContext> {
+        Self::namespace_context(db, &self, selector, self.platform_admin).await
+    }
+
+    async fn namespace_context(
+        db: &sqlx::AnyPool,
+        identity: &Self,
+        selector: Option<&str>,
+        admin: bool,
+    ) -> ApiResult<UserContext> {
         let ns = crate::namespaces::resolve(
             db,
-            &self.user_id,
-            &self.email,
-            self.platform_admin,
+            &identity.user_id,
+            &identity.email,
+            admin,
             selector,
         )
         .await?;
         Ok(UserContext {
-            user_id: self.user_id,
-            email: self.email,
-            platform_admin: self.platform_admin,
+            user_id: identity.user_id,
+            email: identity.email.clone(),
+            platform_admin: identity.platform_admin,
             ns,
+            unprivileged: false,
         })
     }
 }
@@ -109,6 +119,7 @@ pub struct UserContext {
     pub email: String,
     pub platform_admin: bool,
     pub ns: NsAccess,
+    pub unprivileged: bool,
 }
 
 impl UserContext {
@@ -132,20 +143,28 @@ pub async fn is_platform_admin(state: &AppState, user_id: &Uuid) -> ApiResult<bo
 
 async fn identity_for_token(state: &AppState, token: &str) -> ApiResult<Option<Identity>> {
     let hash = sha256_hex(token.as_bytes());
-    let row: Option<(String, String, i64)> = crate::db::query_as(
-        "SELECT users.id, users.email, users.is_platform_admin FROM tokens \
+    let row: Option<(String, String, i64, String)> = crate::db::query_as(
+        "SELECT users.id, users.email, users.is_platform_admin, users.status FROM tokens \
          JOIN users ON users.id = tokens.user_id WHERE tokens.token_hash = ?",
     )
     .bind(hash)
     .fetch_optional(&state.db)
     .await?;
-    Ok(row.and_then(|(id, email, flag)| {
-        let platform_admin = flag != 0 || state.namespaces.is_configured_admin(&email);
-        Some(Identity {
-            user_id: id.parse().ok()?,
-            email,
-            platform_admin,
-        })
+    let Some((id, email, flag, status)) = row else {
+        return Ok(None);
+    };
+    let platform_admin = flag != 0 || state.namespaces.is_configured_admin(&email);
+    if status == "pending" && !platform_admin {
+        return Err(ApiError::forbidden(
+            "this account is awaiting approval by a platform admin",
+        ));
+    }
+    Ok(Some(Identity {
+        user_id: id
+            .parse()
+            .map_err(|_| ApiError::internal("corrupt user id"))?,
+        email,
+        platform_admin,
     }))
 }
 
@@ -161,6 +180,14 @@ pub fn cookie_value(headers: &axum::http::HeaderMap, name: &str) -> Option<Strin
         .find(|(key, _)| key.trim() == name)
         .map(|(_, value)| value.trim().trim_matches('"').to_string())
         .filter(|value| !value.is_empty())
+}
+
+pub fn unprivileged_scope(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(kletka_types::SCOPE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|scope| scope == kletka_types::USER_SCOPE)
 }
 
 pub enum Selector {
@@ -213,16 +240,29 @@ impl FromRequestParts<AppState> for UserContext {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> ApiResult<Self> {
+        let unprivileged = unprivileged_scope(&parts.headers);
         let identity = Identity::from_request_parts(parts, state).await?;
-        match namespace_selector(parts) {
-            Selector::Explicit(key) => identity.in_namespace(&state.db, Some(&key)).await,
-            Selector::Cookie(key) => {
-                match identity.clone().in_namespace(&state.db, Some(&key)).await {
-                    Ok(user) => Ok(user),
-                    Err(_) => identity.in_namespace(&state.db, None).await,
-                }
+        let admin = identity.platform_admin && !unprivileged;
+        let mut user = match namespace_selector(parts) {
+            Selector::Explicit(key) => {
+                select(&state.db, &identity, admin, Some(&key)).await?
             }
-            Selector::Default => identity.in_namespace(&state.db, None).await,
-        }
+            Selector::Cookie(key) => match select(&state.db, &identity, admin, Some(&key)).await {
+                Ok(user) => user,
+                Err(_) => select(&state.db, &identity, admin, None).await?,
+            },
+            Selector::Default => select(&state.db, &identity, admin, None).await?,
+        };
+        user.unprivileged = unprivileged;
+        Ok(user)
     }
+}
+
+async fn select(
+    db: &sqlx::AnyPool,
+    identity: &Identity,
+    admin: bool,
+    selector: Option<&str>,
+) -> ApiResult<UserContext> {
+    Identity::namespace_context(db, identity, selector, admin).await
 }

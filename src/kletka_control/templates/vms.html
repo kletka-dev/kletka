@@ -55,10 +55,10 @@
     <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[#1c2429] px-4 py-3 text-xs text-slate-500">
       <span>{{ vms.len() }} machines</span>
       <span class="flex flex-wrap gap-4">
-        {% if running_count > 0 %}<span class="text-emerald-400">● {{ running_count }} running</span>{% endif %}
-        {% if pending_count > 0 %}<span class="text-amber-400">● {{ pending_count }} pending</span>{% endif %}
-        {% if failed_count > 0 %}<span class="text-red-400">● {{ failed_count }} failed</span>{% endif %}
-        {% if stopped_count > 0 %}<span class="text-slate-400">● {{ stopped_count }} stopped</span>{% endif %}
+        {% if running_count > 0 %}<span class="text-emerald-400">{{ running_count }} running</span>{% endif %}
+        {% if pending_count > 0 %}<span class="text-amber-400">{{ pending_count }} pending</span>{% endif %}
+        {% if failed_count > 0 %}<span class="text-red-400">{{ failed_count }} failed</span>{% endif %}
+        {% if stopped_count > 0 %}<span class="text-slate-400">{{ stopped_count }} stopped</span>{% endif %}
       </span>
     </div>
   </div>
@@ -80,11 +80,22 @@
     <form method="post" action="/vms" class="grid gap-4 p-5 sm:grid-cols-2">
       <div class="sm:col-span-2">
         <label class="mb-1.5 block text-xs text-slate-500" for="vm-name">Name</label>
-        <input id="vm-name" name="name" placeholder="machine-name" maxlength="32" pattern="[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?" title="lowercase letters, digits and dashes; up to 32 characters" class="field">
+        <input id="vm-name" name="name" placeholder="machine-name" maxlength="32" pattern="[a-z0-9]([a-z0-9\-]{0,30}[a-z0-9])?" title="lowercase letters, digits and dashes; up to 32 characters" class="field">
       </div>
       <div>
         <label class="mb-1.5 block text-xs text-slate-500" for="vm-image">Image</label>
+        {% if !images.is_empty() %}
+        <select id="vm-image" name="image" class="field">
+          {% if !default_in_images %}
+          <option value="{{ default_image }}" selected>{{ default_image }}</option>
+          {% endif %}
+          {% for image in images %}
+          <option value="{{ image.name }}" {% if image.name == default_image %}selected{% endif %}>{{ image.name }}</option>
+          {% endfor %}
+        </select>
+        {% else %}
         <input id="vm-image" name="image" value="{{ default_image }}" class="field">
+        {% endif %}
       </div>
       <div>
         <label class="mb-1.5 block text-xs text-slate-500" for="vm-vcpu">vCPU</label>

@@ -76,7 +76,7 @@
     <form method="post" action="/namespaces" class="space-y-4 p-5">
       <div>
         <label class="mb-1.5 block text-xs text-slate-500" for="ns-name">Name</label>
-        <input id="ns-name" name="name" required maxlength="32" pattern="[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?" title="lowercase letters, digits and dashes; up to 32 characters" placeholder="team-name" class="field">
+        <input id="ns-name" name="name" required maxlength="32" pattern="[a-z0-9]([a-z0-9\-]{0,30}[a-z0-9])?" title="lowercase letters, digits and dashes; up to 32 characters" placeholder="team-name" class="field">
       </div>
       <div class="flex justify-end gap-2 border-t border-[#1c2429] pt-4">
         <button type="button" data-close class="btn btn-ghost">Cancel</button>

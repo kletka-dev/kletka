@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
+use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::Json;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -57,13 +57,21 @@ pub async fn poll(
     State(state): State<AppState>,
     Path(flow): Path<String>,
 ) -> ApiResult<Json<OAuthPoll>> {
-    match store::take_completed(&state.db, &flow).await.map_err(db_error)? {
-        Some((token, email)) => Ok(Json(OAuthPoll {
+    match store::take_completed(&state.db, &flow)
+        .await
+        .map_err(db_error)?
+    {
+        Some((token, email)) if !token.is_empty() => Ok(Json(OAuthPoll {
             status: "complete".to_string(),
             token: Some(token),
             email: Some(email),
         })),
-        None => match store::pending(&state.db, &flow).await.map_err(db_error)? {
+        Some((_, email)) if !email.is_empty() => Ok(Json(OAuthPoll {
+            status: "awaiting_approval".to_string(),
+            token: None,
+            email: Some(email),
+        })),
+        Some((_, _)) | None => match store::pending(&state.db, &flow).await.map_err(db_error)? {
             true => Ok(Json(OAuthPoll {
                 status: "pending".to_string(),
                 token: None,
@@ -116,12 +124,10 @@ pub(crate) async fn callback(
         .await
         .map_err(|err| CallbackError::internal(err.to_string()))?
         .filter(|row| row.provider == provider.as_str())
-        .ok_or_else(|| {
-            CallbackError::bad("this sign-in attempt expired; try again".to_string())
-        })?;
+        .ok_or_else(|| CallbackError::bad("this sign-in attempt expired; try again".to_string()))?;
 
     let profile = complete(&state, provider, &query).await?;
-    let user_id = upsert_user(&state, &profile)
+    let (user_id, pending) = upsert_user(&state, &profile)
         .await
         .map_err(|err| CallbackError::internal(err.to_string()))?;
     let email: (String,) = crate::db::query_as("SELECT email FROM users WHERE id = ?")
@@ -129,6 +135,9 @@ pub(crate) async fn callback(
         .fetch_one(&state.db)
         .await
         .map_err(|err| CallbackError::internal(err.to_string()))?;
+    if pending {
+        return pending_response(&state, &row, flow, &email.0).await;
+    }
     let token = mint_token(&state.db, &user_id)
         .await
         .map_err(|err| CallbackError::internal(err.to_string()))?;
@@ -160,6 +169,24 @@ pub(crate) async fn callback(
         urlencode(&email.0)
     );
     Ok(Redirect::to(&target).into_response())
+}
+
+async fn pending_response(
+    state: &AppState,
+    row: &store::StateRow,
+    flow: &str,
+    email: &str,
+) -> Result<Response, CallbackError> {
+    if !row.redirect.is_empty() && row.redirect != "poll" {
+        let target = format!("{}?pending=1&email={}", row.redirect, urlencode(email));
+        return Ok(Redirect::to(&target).into_response());
+    }
+    if row.redirect == "poll" {
+        store::complete(&state.db, flow, "", email)
+            .await
+            .map_err(|err| CallbackError::internal(err.to_string()))?;
+    }
+    Ok(Html(AWAITING_APPROVAL_PAGE).into_response())
 }
 
 pub(crate) struct CallbackError {
@@ -208,18 +235,15 @@ async fn complete(
                 .filter(|(key, _)| key.starts_with("openid."))
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect();
-            state
-                .auth
-                .oauth
-                .verify_steam(&openid)
-                .await
-                .map_err(fail)
+            state.auth.oauth.verify_steam(&openid).await.map_err(fail)
         }
         provider => {
             let code = query
                 .get("code")
                 .filter(|code| !code.is_empty())
-                .ok_or_else(|| CallbackError::bad("the provider did not send an OAuth code".to_string()))?;
+                .ok_or_else(|| {
+                    CallbackError::bad("the provider did not send an OAuth code".to_string())
+                })?;
             state
                 .auth
                 .oauth
@@ -230,7 +254,7 @@ async fn complete(
     }
 }
 
-async fn upsert_user(state: &AppState, profile: &Profile) -> Result<Uuid, sqlx::Error> {
+async fn upsert_user(state: &AppState, profile: &Profile) -> Result<(Uuid, bool), sqlx::Error> {
     let linked: Option<(String,)> = crate::db::query_as(
         "SELECT user_id FROM oauth_accounts WHERE provider = ? AND provider_uid = ?",
     )
@@ -239,47 +263,60 @@ async fn upsert_user(state: &AppState, profile: &Profile) -> Result<Uuid, sqlx::
     .fetch_optional(&state.db)
     .await?;
     if let Some((id,)) = linked {
-        return id.parse().map_err(|_| corrupt_user_id());
+        let user_id = id.parse().map_err(|_| corrupt_user_id())?;
+        return Ok((user_id, false));
     }
-    let existing: Option<(String,)> =
-        crate::db::query_as("SELECT id FROM users WHERE email = ?")
-            .bind(&profile.email)
-            .fetch_optional(&state.db)
-            .await?;
+    let existing: Option<(String,)> = crate::db::query_as("SELECT id FROM users WHERE email = ?")
+        .bind(&profile.email)
+        .fetch_optional(&state.db)
+        .await?;
     if let Some((id,)) = existing {
         store::link_account(&state.db, profile.provider.as_str(), &profile.uid, &id).await?;
-        return id.parse().map_err(|_| corrupt_user_id());
+        let user_id = id.parse().map_err(|_| corrupt_user_id())?;
+        return Ok((user_id, false));
     }
     let user_id = Uuid::new_v4();
-    let insert = crate::db::query("INSERT INTO users (id, email, created_at) VALUES (?, ?, ?)")
-        .bind(user_id.to_string())
-        .bind(&profile.email)
-        .bind(crate::db::now())
-        .execute(&state.db)
-        .await;
+    let pending =
+        state.auth.require_approval && !state.namespaces.is_configured_admin(&profile.email);
+    let status = if pending { "pending" } else { "active" };
+    let insert =
+        crate::db::query("INSERT INTO users (id, email, status, created_at) VALUES (?, ?, ?, ?)")
+            .bind(user_id.to_string())
+            .bind(&profile.email)
+            .bind(status)
+            .bind(crate::db::now())
+            .execute(&state.db)
+            .await;
     if crate::db::is_unique_violation(&insert) {
         let (id,): (String,) = crate::db::query_as("SELECT id FROM users WHERE email = ?")
             .bind(&profile.email)
             .fetch_one(&state.db)
             .await?;
         store::link_account(&state.db, profile.provider.as_str(), &profile.uid, &id).await?;
-        return id.parse().map_err(|_| corrupt_user_id());
+        let user_id = id.parse().map_err(|_| corrupt_user_id())?;
+        return Ok((user_id, false));
     }
     let _ = insert;
-    store::link_account(&state.db, profile.provider.as_str(), &profile.uid, &user_id.to_string())
-        .await?;
+    store::link_account(
+        &state.db,
+        profile.provider.as_str(),
+        &profile.uid,
+        &user_id.to_string(),
+    )
+    .await?;
     crate::namespaces::ensure_personal(&state.db, &user_id, &profile.email)
         .await
         .map_err(|err| sqlx::Error::Configuration(err.message.into()))?;
-    audit::record(
-        &state.db,
-        audit::Event::user(user_id, "account.signup", &RequestMeta::default())
-            .detail(serde_json::json!({
-                "via": format!("oauth:{}", profile.provider.as_str()),
-            })),
-    )
-    .await;
-    Ok(user_id)
+    let mut event = audit::Event::user(user_id, "account.signup", &RequestMeta::default()).detail(
+        serde_json::json!({
+            "via": format!("oauth:{}", profile.provider.as_str()),
+        }),
+    );
+    if pending {
+        event = event.detail(serde_json::json!({ "pending": true }));
+    }
+    audit::record(&state.db, event).await;
+    Ok((user_id, pending))
 }
 
 fn corrupt_user_id() -> sqlx::Error {
@@ -300,7 +337,8 @@ fn provider_of(state: &AppState, raw: &str) -> ApiResult<ProviderId> {
 
 fn cli_redirect(uri: &str) -> ApiResult<&str> {
     let trimmed = uri.trim_end_matches('/');
-    let valid = (trimmed.starts_with("http://127.0.0.1:") || trimmed.starts_with("http://localhost:"))
+    let valid = (trimmed.starts_with("http://127.0.0.1:")
+        || trimmed.starts_with("http://localhost:"))
         && trimmed
             .rsplit(':')
             .next()
@@ -330,12 +368,29 @@ const SIGNED_IN_PAGE: &str = r#"<!DOCTYPE html>
 </body>
 </html>"#;
 
+const AWAITING_APPROVAL_PAGE: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>kletka — awaiting approval</title>
+</head>
+<body style="font-family: system-ui, sans-serif; text-align: center; padding: 4rem;">
+<h1>Account created</h1>
+<p>Your account is awaiting approval by a platform admin.<br>
+Try signing in again once it has been approved.</p>
+</body>
+</html>"#;
+
 mod store {
     use sqlx::AnyPool;
 
     const TTL_SECS: i64 = 600;
 
-    pub async fn create_state(db: &AnyPool, provider: &str, redirect: &str) -> Result<String, sqlx::Error> {
+    pub async fn create_state(
+        db: &AnyPool,
+        provider: &str,
+        redirect: &str,
+    ) -> Result<String, sqlx::Error> {
         let state: [u8; 32] = rand::random();
         let state: String = state.iter().map(|byte| format!("{byte:02x}")).collect();
         crate::db::query("DELETE FROM oauth_states WHERE created_at < ?")
@@ -395,7 +450,10 @@ mod store {
         Ok(())
     }
 
-    pub async fn take_completed(db: &AnyPool, state: &str) -> Result<Option<(String, String)>, sqlx::Error> {
+    pub async fn take_completed(
+        db: &AnyPool,
+        state: &str,
+    ) -> Result<Option<(String, String)>, sqlx::Error> {
         let row: Option<(String, String)> =
             crate::db::query_as("SELECT token, email FROM oauth_states WHERE state = ?")
                 .bind(state)
@@ -404,14 +462,14 @@ mod store {
         let Some((token, email)) = row else {
             return Ok(None);
         };
-        if token.is_empty() {
-            return Ok(None);
+        let completed = !token.is_empty() || !email.is_empty();
+        if completed {
+            crate::db::query("DELETE FROM oauth_states WHERE state = ?")
+                .bind(state)
+                .execute(db)
+                .await?;
         }
-        crate::db::query("DELETE FROM oauth_states WHERE state = ?")
-            .bind(state)
-            .execute(db)
-            .await?;
-        Ok(Some((token, email)))
+        Ok(completed.then_some((token, email)))
     }
 
     pub async fn pending(db: &AnyPool, state: &str) -> Result<bool, sqlx::Error> {
@@ -455,7 +513,11 @@ mod tests {
     async fn methods_reports_only_enabled_providers() {
         let (state, _guard) = test_state().await;
         let app = crate::router(state);
-        let (status, body) = call(app, json_req("GET", "/v1/auth/methods", None, serde_json::json!({}))).await;
+        let (status, body) = call(
+            app,
+            json_req("GET", "/v1/auth/methods", None, serde_json::json!({})),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["password"], true);
         assert_eq!(body["oauth"].as_array().unwrap().len(), 0);
@@ -509,10 +571,7 @@ mod tests {
         state_with_auth(state, true)
     }
 
-    fn state_with_auth(
-        state: crate::state::AppState,
-        password: bool,
-    ) -> crate::state::AppState {
+    fn state_with_auth(state: crate::state::AppState, password: bool) -> crate::state::AppState {
         let mut oauth = crate::oauth::OAuthSettings::default();
         oauth.public_url = "https://control.example.com".to_string();
         oauth.github = Some(crate::oauth::OAuth2Client {
@@ -520,7 +579,11 @@ mod tests {
             client_secret: "shh".to_string(),
         });
         crate::state::AppState {
-            auth: std::sync::Arc::new(crate::state::AuthSettings { password, oauth }),
+            auth: std::sync::Arc::new(crate::state::AuthSettings {
+                password,
+                require_approval: false,
+                oauth,
+            }),
             ..state
         }
     }
@@ -610,7 +673,12 @@ mod tests {
 
         let (status, body) = call(
             app.clone(),
-            json_req("GET", &format!("/v1/auth/oauth/poll/{flow}"), None, serde_json::json!({})),
+            json_req(
+                "GET",
+                &format!("/v1/auth/oauth/poll/{flow}"),
+                None,
+                serde_json::json!({}),
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -622,7 +690,12 @@ mod tests {
 
         let (status, body) = call(
             app.clone(),
-            json_req("GET", &format!("/v1/auth/oauth/poll/{flow}"), None, serde_json::json!({})),
+            json_req(
+                "GET",
+                &format!("/v1/auth/oauth/poll/{flow}"),
+                None,
+                serde_json::json!({}),
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -632,7 +705,12 @@ mod tests {
 
         let (status, body) = call(
             app,
-            json_req("GET", &format!("/v1/auth/oauth/poll/{flow}"), None, serde_json::json!({})),
+            json_req(
+                "GET",
+                &format!("/v1/auth/oauth/poll/{flow}"),
+                None,
+                serde_json::json!({}),
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -660,7 +738,10 @@ mod tests {
             .and_then(|value| value.to_str().ok())
             .unwrap()
             .to_string();
-        assert!(location.starts_with("https://github.com/login/oauth/authorize?"), "{location}");
+        assert!(
+            location.starts_with("https://github.com/login/oauth/authorize?"),
+            "{location}"
+        );
         assert!(location.contains("redirect_uri="), "{location}");
 
         let (status, _) = call(

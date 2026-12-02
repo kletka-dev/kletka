@@ -8,7 +8,7 @@ macro_rules! ns_select {
     ($tail:literal) => {
         concat!(
             "SELECT id, name, personal_user_id, quota_max_vms, quota_max_vcpu, quota_max_mem_mib, \
-             created_by, created_at FROM namespaces ",
+             quota_max_disk_mib, created_by, created_at FROM namespaces ",
             $tail
         )
     };
@@ -22,6 +22,7 @@ pub struct NamespaceRow {
     pub quota_max_vms: Option<i64>,
     pub quota_max_vcpu: Option<i64>,
     pub quota_max_mem_mib: Option<i64>,
+    pub quota_max_disk_mib: Option<i64>,
     pub created_by: Option<String>,
     pub created_at: i64,
 }
@@ -293,13 +294,15 @@ pub async fn create(
     let mut tx = db.begin().await?;
     let insert = crate::db::query(
         "INSERT INTO namespaces (id, name, personal_user_id, quota_max_vms, quota_max_vcpu, \
-         quota_max_mem_mib, created_by, created_at) VALUES (?, ?, NULL, ?, ?, ?, ?, ?)",
+         quota_max_mem_mib, quota_max_disk_mib, created_by, created_at) \
+         VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id.to_string())
     .bind(name)
     .bind(quotas.max_vms as i64)
     .bind(quotas.max_vcpu as i64)
     .bind(quotas.max_mem_mib as i64)
+    .bind(quotas.max_disk_mib as i64)
     .bind(user_id.to_string())
     .bind(crate::db::now())
     .execute(&mut *tx)
@@ -387,6 +390,28 @@ pub async fn members(db: &sqlx::AnyPool, ns_id: &Uuid) -> ApiResult<Vec<Namespac
             })
         })
         .collect()
+}
+
+pub async fn owner_emails(db: &sqlx::AnyPool, row: &NamespaceRow) -> ApiResult<Vec<String>> {
+    let emails: Vec<(String,)> = crate::db::query_as(
+        "SELECT u.email FROM namespace_members m \
+         JOIN users u ON u.id = m.user_id \
+         WHERE m.namespace_id = ? AND m.role = 'owner' ORDER BY u.email",
+    )
+    .bind(&row.id)
+    .fetch_all(db)
+    .await?;
+    if !emails.is_empty() {
+        return Ok(emails.into_iter().map(|(email,)| email).collect());
+    }
+    if let Some(user_id) = &row.personal_user_id {
+        let email: Option<(String,)> = crate::db::query_as("SELECT email FROM users WHERE id = ?")
+            .bind(user_id)
+            .fetch_optional(db)
+            .await?;
+        return Ok(email.into_iter().map(|(email,)| email).collect());
+    }
+    Ok(Vec::new())
 }
 
 async fn owner_count<'e, E>(db: E, ns_id: &Uuid) -> Result<i64, sqlx::Error>
@@ -580,12 +605,13 @@ pub async fn set_quota(
     }
     let limits = limits.unwrap_or(settings.default_quotas);
     crate::db::query(
-        "UPDATE namespaces SET quota_max_vms = ?, quota_max_vcpu = ?, quota_max_mem_mib = ? \
-         WHERE id = ?",
+        "UPDATE namespaces SET quota_max_vms = ?, quota_max_vcpu = ?, quota_max_mem_mib = ?, \
+         quota_max_disk_mib = ? WHERE id = ?",
     )
     .bind(limits.max_vms as i64)
     .bind(limits.max_vcpu as i64)
     .bind(limits.max_mem_mib as i64)
+    .bind(limits.max_disk_mib as i64)
     .bind(&row.id)
     .execute(db)
     .await?;

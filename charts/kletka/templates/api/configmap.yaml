@@ -43,6 +43,7 @@
   "KLETKA_NAMESPACE_DEFAULT_MAX_VMS" (toString (int .Values.api.namespaces.defaultQuota.maxVms))
   "KLETKA_NAMESPACE_DEFAULT_MAX_VCPU" (toString (int .Values.api.namespaces.defaultQuota.maxVcpu))
   "KLETKA_NAMESPACE_DEFAULT_MAX_MEM_MIB" (toString (int .Values.api.namespaces.defaultQuota.maxMemMib))
+  "KLETKA_NAMESPACE_DEFAULT_MAX_DISK_MIB" (toString (int .Values.api.namespaces.defaultQuota.maxDiskMib))
 }}
 {{- $agentImages := include "kletka.vmAgentImages" . }}
 {{- if $agentImages }}
@@ -57,6 +58,7 @@
 {{- $_ := unset $config "KLETKA_DATABASE_URL" }}
 {{- end }}
 {{- $_ := set $config "KLETKA_AUTH_PASSWORD" (toString .Values.api.auth.password) }}
+{{- $_ := set $config "KLETKA_AUTH_REQUIRE_APPROVAL" (toString .Values.api.auth.requireApproval) }}
 {{- if $publicUrl }}
 {{- $_ := set $config "KLETKA_PUBLIC_URL" $publicUrl }}
 {{- end }}

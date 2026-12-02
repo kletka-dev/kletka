@@ -141,9 +141,6 @@
           <div class="flex items-center justify-between gap-3 border-b border-[#141b21] py-2">
             <dt class="text-xs text-slate-500">Disk</dt><dd class="text-slate-300">{{ vm.disk_display }}</dd>
           </div>
-          <div class="flex items-center justify-between gap-3 border-b border-[#141b21] py-2">
-            <dt class="text-xs text-slate-500">Node</dt><dd class="truncate text-slate-300">{% if vm.node.is_some() %}{{ vm.node.as_deref().unwrap_or("") }}{% else %}—{% endif %}</dd>
-          </div>
           <div class="flex items-center justify-between gap-3 py-2">
             <dt class="text-xs text-slate-500">Status</dt><dd class="text-slate-300">{{ vm.status }}</dd>
           </div>

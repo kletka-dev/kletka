@@ -72,6 +72,7 @@ pub(crate) async fn clone_internal(
         &namespace_id,
         dest_spec.vcpu,
         dest_spec.memory_mib,
+        dest_spec.disk_mib,
         true,
     )
     .await?;

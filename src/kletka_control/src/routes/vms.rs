@@ -1,5 +1,5 @@
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use kletka_types::{
     CreateVmRequest, CreateVmResponse, MAX_VCPUS, MIN_MEMORY_MIB, RebaseVmRequest, ResizeVmRequest,
@@ -14,10 +14,21 @@ use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use kletka_types::NamespaceRole;
 
+macro_rules! vm_select {
+    ($tail:literal) => {
+        concat!(
+            "SELECT vms.*, namespaces.name AS namespace_name FROM vms \
+             JOIN namespaces ON namespaces.id = vms.namespace_id ",
+            $tail
+        )
+    };
+}
+
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct VmRow {
     pub id: String,
     pub namespace_id: String,
+    pub namespace_name: String,
     pub created_by: Option<String>,
     pub name: String,
     pub image: String,
@@ -92,11 +103,27 @@ pub(crate) fn default_vm_name(vm_id: &Uuid) -> String {
 
 pub(crate) async fn list_owned(db: &sqlx::AnyPool, namespace: &Uuid) -> ApiResult<Vec<VmRow>> {
     Ok(
-        crate::db::query_as("SELECT * FROM vms WHERE namespace_id = ? ORDER BY created_at")
+        crate::db::query_as(vm_select!("WHERE vms.namespace_id = ? ORDER BY vms.created_at"))
             .bind(namespace.to_string())
             .fetch_all(db)
             .await?,
     )
+}
+
+pub(crate) async fn list_accessible(db: &sqlx::AnyPool, user: &UserContext) -> ApiResult<Vec<VmRow>> {
+    if user.platform_admin && !user.unprivileged {
+        return Ok(crate::db::query_as(vm_select!("ORDER BY vms.created_at"))
+            .fetch_all(db)
+            .await?);
+    }
+    Ok(crate::db::query_as(vm_select!(
+        "WHERE vms.namespace_id IN \
+         (SELECT namespace_id FROM namespace_members WHERE user_id = ?) \
+         ORDER BY vms.created_at"
+    ))
+    .bind(user.user_id.to_string())
+    .fetch_all(db)
+    .await?)
 }
 
 pub(crate) fn vm_wire(row: &VmRow) -> ApiResult<Vm> {
@@ -112,6 +139,7 @@ pub(crate) fn vm_wire(row: &VmRow) -> ApiResult<Vm> {
         status: VmStatus::parse(&row.status)
             .ok_or_else(|| ApiError::internal(format!("unknown vm status {}", row.status)))?,
         assigned_node: row.assigned_node.clone(),
+        namespace: Some(row.namespace_name.clone()),
         idle_timeout_secs: crate::idle::effective_timeout_secs(row.idle_timeout_secs),
         idle_timeout_default: row.idle_timeout_secs.is_none(),
         last_active_at: row.last_active_at.map(crate::db::timestamp),
@@ -193,7 +221,7 @@ fn has_full_tunnel_route(config: &str) -> bool {
 }
 
 pub(crate) async fn fetch_vm(db: &sqlx::AnyPool, id: &str) -> ApiResult<Option<VmRow>> {
-    Ok(crate::db::query_as("SELECT * FROM vms WHERE id = ?")
+    Ok(crate::db::query_as(vm_select!("WHERE vms.id = ?"))
         .bind(id)
         .fetch_optional(db)
         .await?)
@@ -206,12 +234,13 @@ pub async fn find_vm(db: &sqlx::AnyPool, user: &UserContext, key: &str) -> ApiRe
     {
         return Ok(row);
     }
-    let by_name: Option<VmRow> =
-        crate::db::query_as("SELECT * FROM vms WHERE name = ? AND namespace_id = ?")
-            .bind(key)
-            .bind(user.ns.id.to_string())
-            .fetch_optional(db)
-            .await?;
+    let by_name: Option<VmRow> = crate::db::query_as(vm_select!(
+        "WHERE vms.name = ? AND vms.namespace_id = ?"
+    ))
+    .bind(key)
+    .bind(user.ns.id.to_string())
+    .fetch_optional(db)
+    .await?;
     by_name.ok_or_else(|| {
         ApiError::not_found(format!(
             "vm '{key}' not found in namespace '{}'",
@@ -228,7 +257,7 @@ pub(crate) async fn vm_role(
     if vm.namespace_id == user.ns.id.to_string() {
         return Ok(Some(user.ns.role));
     }
-    if user.platform_admin {
+    if user.platform_admin && !user.unprivileged {
         return Ok(Some(NamespaceRole::Owner));
     }
     crate::namespaces::role_of(db, &vm.namespace_id, &user.user_id).await
@@ -260,7 +289,7 @@ pub(crate) async fn create_vm_and_job(
         .fetch_optional(&state.db)
         .await?;
         if let Some((vm_id, _job_id)) = existing {
-            let vm: VmRow = crate::db::query_as("SELECT * FROM vms WHERE id = ?")
+            let vm: VmRow = crate::db::query_as(vm_select!("WHERE vms.id = ?"))
                 .bind(&vm_id)
                 .fetch_optional(&state.db)
                 .await?
@@ -302,7 +331,15 @@ pub(crate) async fn create_vm_and_job(
     let placement = crate::k8s::pod_name(&vm_id);
 
     let mut tx = state.db.begin().await?;
-    crate::quota::check_tx(&mut tx, namespace, spec.vcpu, spec.memory_mib, true).await?;
+    crate::quota::check_tx(
+        &mut tx,
+        namespace,
+        spec.vcpu,
+        spec.memory_mib,
+        spec.disk_mib,
+        true,
+    )
+    .await?;
     let insert = crate::db::query(
         "INSERT INTO vms (id, namespace_id, created_by, name, image, vcpu, memory_mib, disk_mib, \
          nat, status, assigned_node, created_at, idle_timeout_secs, last_active_at)
@@ -403,10 +440,23 @@ pub async fn create(
     Ok(Json(CreateVmResponse { vm: vm_wire(&vm)? }))
 }
 
-pub async fn list(State(state): State<AppState>, user: UserContext) -> ApiResult<Json<Vec<Vm>>> {
-    list_owned(&state.db, &user.ns.id)
-        .await?
-        .iter()
+#[derive(Debug, Deserialize)]
+pub struct ListVms {
+    #[serde(default)]
+    pub all: Option<bool>,
+}
+
+pub async fn list(
+    State(state): State<AppState>,
+    user: UserContext,
+    Query(query): Query<ListVms>,
+) -> ApiResult<Json<Vec<Vm>>> {
+    let rows = if query.all.unwrap_or(false) {
+        list_accessible(&state.db, &user).await?
+    } else {
+        list_owned(&state.db, &user.ns.id).await?
+    };
+    rows.iter()
         .map(vm_wire)
         .collect::<ApiResult<Vec<_>>>()
         .map(Json)
@@ -487,6 +537,7 @@ pub(crate) async fn start_vm(
         &vm_id,
         spec.vcpu,
         spec.memory_mib,
+        spec.disk_mib,
     )
     .await?;
     if let Err(err) = state
@@ -762,6 +813,17 @@ pub async fn resize(
             "{memory_mib} MiB of memory exceed the namespace quota of {} MiB",
             quotas.max_mem_mib
         )));
+    }
+    if disk_mib != current_disk_mib {
+        let used = crate::quota::usage(&state.db, &vm.namespace_uuid()?).await?;
+        if used.disk_mib + disk_mib > quotas.max_disk_mib {
+            return Err(ApiError::quota(format!(
+                "{} MiB of disk exceed the namespace quota of {} MiB ({} MiB already used)",
+                used.disk_mib + disk_mib,
+                quotas.max_disk_mib,
+                used.disk_mib
+            )));
+        }
     }
 
     let vm_id = vm.uuid()?;

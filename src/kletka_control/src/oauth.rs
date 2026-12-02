@@ -93,8 +93,10 @@ impl OAuthSettings {
                     client_secret,
                 })
             },
-            steam: kletka_types::env_bool("KLETKA_OAUTH_STEAM_ENABLED", false).then(|| SteamClient {
-                api_key: kletka_types::env_var("KLETKA_OAUTH_STEAM_API_KEY"),
+            steam: kletka_types::env_bool("KLETKA_OAUTH_STEAM_ENABLED", false).then(|| {
+                SteamClient {
+                    api_key: kletka_types::env_var("KLETKA_OAUTH_STEAM_API_KEY"),
+                }
             }),
             http: reqwest::Client::new(),
         }
@@ -120,7 +122,11 @@ impl OAuthSettings {
     }
 
     pub fn callback_url(&self, provider: ProviderId) -> String {
-        format!("{}/login/oauth/{}/callback", self.public_url, provider.as_str())
+        format!(
+            "{}/login/oauth/{}/callback",
+            self.public_url,
+            provider.as_str()
+        )
     }
 
     pub fn authorize_url(&self, provider: ProviderId, state: &str) -> String {
@@ -199,7 +205,7 @@ impl OAuthSettings {
             .next()
             .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()))
             .ok_or("Steam returned an unexpected identity")?;
-        let email = format!("{steamid}@steam.local");
+        let email = format!("{steamid}@steam");
         let name = match steam.api_key.as_deref().filter(|key| !key.is_empty()) {
             Some(key) => self.steam_name(key, steamid).await,
             None => String::new(),

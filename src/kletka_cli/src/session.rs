@@ -67,6 +67,10 @@ async fn open(
         CliError::new("the stored token is malformed").hint("run `kletka login` again")
     })?;
     request.headers_mut().insert("authorization", auth);
+    request.headers_mut().insert(
+        kletka_types::SCOPE_HEADER,
+        tokio_tungstenite::tungstenite::http::HeaderValue::from_static(kletka_types::USER_SCOPE),
+    );
     if let Some(namespace) = client.namespace() {
         let value = namespace
             .parse()

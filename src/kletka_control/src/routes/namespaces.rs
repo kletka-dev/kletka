@@ -591,6 +591,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn all_listing_spans_accessible_namespaces_only() {
+        let (state, _guard) = test_state().await;
+        let app = crate::router(state.clone());
+        let (alice, alice_id) = signup(&app, "alice@example.com").await;
+        let (bob, bob_id) = signup(&app, "bob@example.com").await;
+        let (carol, carol_id) = signup(&app, "carol@example.com").await;
+
+        let (_, ns) = req(
+            &app,
+            "POST",
+            "/v1/namespaces",
+            &alice,
+            json!({"name": "acme"}),
+        )
+        .await;
+        let ns_id = ns["id"].as_str().unwrap().to_string();
+        let (status, _) = req(
+            &app,
+            "POST",
+            "/v1/namespaces/acme/members",
+            &alice,
+            json!({"email": "bob@example.com"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let alice_vm = vm_in(&state, &ns_id, &alice_id, "shared").await;
+        vm_in(&state, &ns_id, &bob_id, "bobs").await;
+        let (carol_ns,): (String,) =
+            crate::db::query_as("SELECT id FROM namespaces WHERE personal_user_id = ?")
+                .bind(&carol_id)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        vm_in(&state, &carol_ns, &carol_id, "private").await;
+
+        let (_, list) = req(&app, "GET", "/v1/vms?all=true", &bob, json!({})).await;
+        assert_eq!(list.as_array().unwrap().len(), 2, "{list}");
+        assert!(
+            list.as_array()
+                .unwrap()
+                .iter()
+                .all(|vm| vm["namespace"] == "acme"),
+            "{list}"
+        );
+        assert!(
+            list.as_array()
+                .unwrap()
+                .iter()
+                .any(|vm| vm["id"] == alice_vm),
+            "{list}"
+        );
+
+        let (_, mine) = req(&app, "GET", "/v1/vms", &bob, json!({})).await;
+        assert_eq!(
+            mine.as_array().unwrap().len(),
+            0,
+            "the default listing stays scoped to one namespace"
+        );
+
+        let (_, list) = req(&app, "GET", "/v1/vms?all=true", &carol, json!({})).await;
+        assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+        assert_eq!(list[0]["namespace"], "carol", "{list}");
+        assert_eq!(list[0]["name"], "private", "{list}");
+    }
+
+    #[tokio::test]
+    async fn the_cli_scope_header_keeps_platform_admins_to_membership() {
+        let (mut state, _guard) = test_state().await;
+        state.namespaces = std::sync::Arc::new(NamespaceSettings {
+            platform_admins: vec!["root@example.com".into()],
+            ..NamespaceSettings::default()
+        });
+        let app = crate::router(state.clone());
+        let (root, _) = signup(&app, "Root@Example.com").await;
+        let (alice, alice_id) = signup(&app, "alice@example.com").await;
+        let (_, ns) = req(
+            &app,
+            "POST",
+            "/v1/namespaces",
+            &alice,
+            json!({"name": "acme"}),
+        )
+        .await;
+        let ns_id = ns["id"].as_str().unwrap().to_string();
+        let alice_vm = vm_in(&state, &ns_id, &alice_id, "shared").await;
+
+        let as_cli = |method: &str, uri: &str| {
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("authorization", format!("Bearer {root}"))
+                .header(kletka_types::SCOPE_HEADER, kletka_types::USER_SCOPE)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let undeclared = |method: &str, uri: &str| {
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("authorization", format!("Bearer {root}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        let (status, list) = call(app.clone(), as_cli("GET", "/v1/vms?all=true")).await;
+        assert_eq!(
+            (status, list.as_array().unwrap().len()),
+            (StatusCode::OK, 0),
+            "{list}"
+        );
+        let (status, _) = call(app.clone(), as_cli("GET", &format!("/v1/vms/{alice_vm}"))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(app.clone(), as_cli("DELETE", &format!("/v1/vms/{alice_vm}"))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(app.clone(), as_cli("GET", "/v1/vms?namespace=acme")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, list) = call(app.clone(), undeclared("GET", "/v1/vms?all=true")).await;
+        assert_eq!(
+            (status, list.as_array().unwrap().len()),
+            (StatusCode::OK, 1),
+            "{list}"
+        );
+        let (status, _) = call(app.clone(), undeclared("GET", &format!("/v1/vms/{alice_vm}"))).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(app, undeclared("GET", "/v1/vms?namespace=acme")).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn stale_namespace_cookies_fall_back_but_explicit_selectors_fail() {
         let (state, _guard) = test_state().await;
         let app = crate::router(state);

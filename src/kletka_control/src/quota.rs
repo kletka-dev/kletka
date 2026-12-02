@@ -7,6 +7,7 @@ pub const DEFAULT_QUOTAS: Quotas = Quotas {
     max_vms: 5,
     max_vcpu: 8,
     max_mem_mib: 8192,
+    max_disk_mib: 30720,
 };
 
 pub async fn account(
@@ -27,10 +28,11 @@ pub async fn usage<'e, E>(db: E, namespace: &Uuid) -> Result<Usage, sqlx::Error>
 where
     E: sqlx::Executor<'e, Database = sqlx::Any>,
 {
-    let row: (i64, Option<i64>, Option<i64>) = crate::db::query_as(
+    let row: (i64, Option<i64>, Option<i64>, Option<i64>) = crate::db::query_as(
         "SELECT COUNT(*),
                 CAST(COALESCE(SUM(CASE WHEN status IN ('pending','running','rebasing','cloning') THEN vcpu ELSE 0 END), 0) AS BIGINT),
-                CAST(COALESCE(SUM(CASE WHEN status IN ('pending','running','rebasing','cloning') THEN memory_mib ELSE 0 END), 0) AS BIGINT)
+                CAST(COALESCE(SUM(CASE WHEN status IN ('pending','running','rebasing','cloning') THEN memory_mib ELSE 0 END), 0) AS BIGINT),
+                CAST(COALESCE(SUM(CASE WHEN status IN ('pending','running','rebasing','cloning') THEN disk_mib ELSE 0 END), 0) AS BIGINT)
          FROM vms WHERE namespace_id = ?",
     )
     .bind(namespace.to_string())
@@ -40,6 +42,7 @@ where
         vms: row.0 as usize,
         vcpu: row.1.unwrap_or(0) as usize,
         mem_mib: row.2.unwrap_or(0) as usize,
+        disk_mib: row.3.unwrap_or(0) as usize,
     })
 }
 
@@ -47,20 +50,23 @@ pub async fn quotas<'e, E>(db: E, namespace: &Uuid) -> Result<Quotas, sqlx::Erro
 where
     E: sqlx::Executor<'e, Database = sqlx::Any>,
 {
-    let row: Option<(Option<i64>, Option<i64>, Option<i64>)> = crate::db::query_as(
+    type Overrides = (Option<i64>, Option<i64>, Option<i64>, Option<i64>);
+    let row: Option<Overrides> = crate::db::query_as(
         "SELECT COALESCE(n.quota_max_vms, u.quota_max_vms),
                 COALESCE(n.quota_max_vcpu, u.quota_max_vcpu),
-                COALESCE(n.quota_max_mem_mib, u.quota_max_mem_mib)
+                COALESCE(n.quota_max_mem_mib, u.quota_max_mem_mib),
+                COALESCE(n.quota_max_disk_mib, u.quota_max_disk_mib)
          FROM namespaces n LEFT JOIN users u ON u.id = n.personal_user_id WHERE n.id = ?",
     )
     .bind(namespace.to_string())
     .fetch_optional(db)
     .await?;
-    let (vms, vcpu, mem) = row.unwrap_or((None, None, None));
+    let (vms, vcpu, mem, disk) = row.unwrap_or((None, None, None, None));
     Ok(Quotas {
         max_vms: vms.map_or(DEFAULT_QUOTAS.max_vms, |v| v.max(0) as usize),
         max_vcpu: vcpu.map_or(DEFAULT_QUOTAS.max_vcpu, |v| v.max(0) as usize),
         max_mem_mib: mem.map_or(DEFAULT_QUOTAS.max_mem_mib, |v| v.max(0) as usize),
+        max_disk_mib: disk.map_or(DEFAULT_QUOTAS.max_disk_mib, |v| v.max(0) as usize),
     })
 }
 
@@ -69,9 +75,10 @@ pub async fn check_tx(
     namespace: &Uuid,
     vcpu: usize,
     mem_mib: usize,
+    disk_mib: usize,
     is_new_row: bool,
 ) -> ApiResult<()> {
-    check_in(tx, namespace, vcpu, mem_mib, is_new_row).await
+    check_in(tx, namespace, vcpu, mem_mib, disk_mib, is_new_row).await
 }
 
 pub async fn claim_start(
@@ -80,9 +87,10 @@ pub async fn claim_start(
     vm_id: &Uuid,
     vcpu: usize,
     mem_mib: usize,
+    disk_mib: usize,
 ) -> ApiResult<()> {
     let mut tx = db.begin().await?;
-    check_in(&mut tx, namespace, vcpu, mem_mib, false).await?;
+    check_in(&mut tx, namespace, vcpu, mem_mib, disk_mib, false).await?;
     let updated = crate::db::query(
         "UPDATE vms SET status = 'pending', desired_state = 'running' \
          WHERE id = ? AND status IN ('stopped', 'failed')",
@@ -104,12 +112,19 @@ async fn check_in(
     namespace: &Uuid,
     vcpu: usize,
     mem_mib: usize,
+    disk_mib: usize,
     is_new_row: bool,
 ) -> ApiResult<()> {
     let limits = quotas(&mut *conn, namespace).await?;
     let used = usage(&mut *conn, namespace).await?;
-    let (max_vms, max_vcpu, max_mem_mib) = (limits.max_vms, limits.max_vcpu, limits.max_mem_mib);
-    let (used_vms, used_vcpu, used_mem) = (used.vms, used.vcpu, used.mem_mib);
+    let (max_vms, max_vcpu, max_mem_mib, max_disk_mib) = (
+        limits.max_vms,
+        limits.max_vcpu,
+        limits.max_mem_mib,
+        limits.max_disk_mib,
+    );
+    let (used_vms, used_vcpu, used_mem, used_disk) =
+        (used.vms, used.vcpu, used.mem_mib, used.disk_mib);
     let vms = used_vms + usize::from(is_new_row);
     if vms > max_vms {
         return Err(ApiError::quota(format!(
@@ -126,6 +141,11 @@ async fn check_in(
             "not enough memory quota ({used_mem} + {mem_mib} > max {max_mem_mib} MiB)"
         )));
     }
+    if used_disk + disk_mib > max_disk_mib {
+        return Err(ApiError::quota(format!(
+            "not enough disk quota ({used_disk} + {disk_mib} > max {max_disk_mib} MiB)"
+        )));
+    }
     Ok(())
 }
 
@@ -135,24 +155,28 @@ pub async fn set_quotas(
     limits: &Quotas,
 ) -> Result<Quotas, sqlx::Error> {
     crate::db::query(
-        "UPDATE users SET quota_max_vms = ?, quota_max_vcpu = ?, quota_max_mem_mib = ? WHERE id = ?",
+        "UPDATE users SET quota_max_vms = ?, quota_max_vcpu = ?, quota_max_mem_mib = ?, \
+         quota_max_disk_mib = ? WHERE id = ?",
     )
     .bind(limits.max_vms as i64)
     .bind(limits.max_vcpu as i64)
     .bind(limits.max_mem_mib as i64)
+    .bind(limits.max_disk_mib as i64)
     .bind(user_id.to_string())
     .execute(db)
     .await?;
-    let row: Option<(i64, i64, i64)> = crate::db::query_as(
-        "SELECT quota_max_vms, quota_max_vcpu, quota_max_mem_mib FROM users WHERE id = ?",
+    let row: Option<(i64, i64, i64, i64)> = crate::db::query_as(
+        "SELECT quota_max_vms, quota_max_vcpu, quota_max_mem_mib, quota_max_disk_mib \
+         FROM users WHERE id = ?",
     )
     .bind(user_id.to_string())
     .fetch_optional(db)
     .await?;
-    Ok(row.map_or(DEFAULT_QUOTAS, |(vms, vcpu, mem)| Quotas {
+    Ok(row.map_or(DEFAULT_QUOTAS, |(vms, vcpu, mem, disk)| Quotas {
         max_vms: vms.max(0) as usize,
         max_vcpu: vcpu.max(0) as usize,
         max_mem_mib: mem.max(0) as usize,
+        max_disk_mib: disk.max(0) as usize,
     }))
 }
 
@@ -227,10 +251,10 @@ mod tests {
         let a = vm(&db, &owner, "a", "stopped").await;
         let b = vm(&db, &owner, "b", "stopped").await;
 
-        claim_start(&db, &owner, &a, 2, 1024).await.unwrap();
+        claim_start(&db, &owner, &a, 2, 1024, 0).await.unwrap();
         assert_eq!(status(&db, &a).await, "pending");
 
-        let err = claim_start(&db, &owner, &b, 2, 1024).await.unwrap_err();
+        let err = claim_start(&db, &owner, &b, 2, 1024, 0).await.unwrap_err();
         assert_eq!(
             err.status,
             axum::http::StatusCode::PAYMENT_REQUIRED,
@@ -247,8 +271,8 @@ mod tests {
         let owner = owner(&db, 8, 8192).await;
         let a = vm(&db, &owner, "a", "stopped").await;
 
-        claim_start(&db, &owner, &a, 2, 1024).await.unwrap();
-        let err = claim_start(&db, &owner, &a, 2, 1024).await.unwrap_err();
+        claim_start(&db, &owner, &a, 2, 1024, 0).await.unwrap();
+        let err = claim_start(&db, &owner, &a, 2, 1024, 0).await.unwrap_err();
         assert_eq!(err.status, axum::http::StatusCode::CONFLICT, "{err}");
         assert_eq!(status(&db, &a).await, "pending");
 
@@ -262,14 +286,32 @@ mod tests {
         let failed = vm(&db, &owner, "failed", "failed").await;
         let running = vm(&db, &owner, "running", "running").await;
 
-        claim_start(&db, &owner, &failed, 2, 1024).await.unwrap();
+        claim_start(&db, &owner, &failed, 2, 1024, 0).await.unwrap();
         assert_eq!(status(&db, &failed).await, "pending");
 
-        let err = claim_start(&db, &owner, &running, 2, 1024)
+        let err = claim_start(&db, &owner, &running, 2, 1024, 0)
             .await
             .unwrap_err();
         assert_eq!(err.status, axum::http::StatusCode::CONFLICT, "{err}");
         assert_eq!(status(&db, &running).await, "running");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn disk_quota_blocks_vms_beyond_the_ceiling() {
+        let (db, dir) = db().await;
+        let owner = owner(&db, 8, 8192).await;
+
+        let err = claim_start(&db, &owner, &Uuid::new_v4(), 2, 1024, 30721)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.status,
+            axum::http::StatusCode::PAYMENT_REQUIRED,
+            "{err}"
+        );
+        assert!(err.to_string().contains("disk quota"), "{err}");
 
         let _ = std::fs::remove_dir_all(dir);
     }

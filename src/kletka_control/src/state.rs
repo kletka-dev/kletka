@@ -46,6 +46,7 @@ impl Default for NamespaceSettings {
                 max_vms: 10,
                 max_vcpu: 16,
                 max_mem_mib: 16384,
+                max_disk_mib: 30720,
             },
             platform_admins: Vec::new(),
         }
@@ -76,6 +77,8 @@ impl NamespaceSettings {
                     .unwrap_or(defaults.default_quotas.max_vcpu),
                 max_mem_mib: kletka_types::env_parse("KLETKA_NAMESPACE_DEFAULT_MAX_MEM_MIB")
                     .unwrap_or(defaults.default_quotas.max_mem_mib),
+                max_disk_mib: kletka_types::env_parse("KLETKA_NAMESPACE_DEFAULT_MAX_DISK_MIB")
+                    .unwrap_or(defaults.default_quotas.max_disk_mib),
             },
             platform_admins: parse_email_list(
                 &kletka_types::env_var("KLETKA_PLATFORM_ADMINS").unwrap_or_default(),
@@ -102,6 +105,7 @@ pub fn parse_email_list(raw: &str) -> Vec<String> {
 #[derive(Debug, Clone)]
 pub struct AuthSettings {
     pub password: bool,
+    pub require_approval: bool,
     pub oauth: OAuthSettings,
 }
 
@@ -109,6 +113,7 @@ impl Default for AuthSettings {
     fn default() -> Self {
         Self {
             password: true,
+            require_approval: false,
             oauth: OAuthSettings::default(),
         }
     }
@@ -118,6 +123,7 @@ impl AuthSettings {
     pub fn from_env() -> Self {
         Self {
             password: kletka_types::env_bool("KLETKA_AUTH_PASSWORD", true),
+            require_approval: kletka_types::env_bool("KLETKA_AUTH_REQUIRE_APPROVAL", false),
             oauth: OAuthSettings::from_env(),
         }
     }
@@ -192,6 +198,7 @@ impl AppState {
             namespaces: Arc::new(NamespaceSettings::default()),
             auth: Arc::new(AuthSettings {
                 password: true,
+                require_approval: false,
                 oauth: OAuthSettings::default(),
             }),
         }

@@ -26,6 +26,11 @@
     {% if providers.is_empty() && !password %}
     <p class="text-sm text-[#ff8a8d]">This deployment has no sign-up methods enabled.</p>
     {% endif %}
+    {% if require_approval %}
+    <p class="mb-3 rounded-md border border-[#1c2429] bg-[#141c23] px-3 py-2 text-xs text-slate-400">
+      New accounts need approval by a platform admin before they can sign in.
+    </p>
+    {% endif %}
     {% for provider in providers %}
     <a href="/login/oauth/{{ provider.id }}" class="btn btn-ghost mb-2 w-full">Sign up with {{ provider.label }}</a>
     {% endfor %}

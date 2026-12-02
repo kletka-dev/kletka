@@ -48,6 +48,8 @@ impl Default for VmSpec {
 pub struct Vm {
     pub id: Uuid,
     pub name: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
     pub image: String,
     pub vcpu: usize,
     pub memory_mib: usize,
@@ -120,6 +122,8 @@ pub struct QuotaInfo {
     pub max_vms: usize,
     pub max_vcpu: usize,
     pub max_mem_mib: usize,
+    #[serde(default)]
+    pub max_disk_mib: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +131,8 @@ pub struct UsageInfo {
     pub vms: usize,
     pub vcpu: usize,
     pub mem_mib: usize,
+    #[serde(default)]
+    pub disk_mib: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +148,8 @@ pub struct AccountInfo {
 }
 
 pub const NAMESPACE_HEADER: &str = "x-kletka-namespace";
+pub const SCOPE_HEADER: &str = "x-kletka-scope";
+pub const USER_SCOPE: &str = "user";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -231,6 +239,8 @@ pub struct UserSummary {
     pub platform_admin: bool,
     pub max_namespaces: Option<usize>,
     pub namespaces_owned: usize,
+    #[serde(default)]
+    pub status: String,
     #[serde(with = "time::rfc3339")]
     pub created_at: Timestamp,
 }
@@ -241,6 +251,8 @@ pub struct UpdateUserRequest {
     pub platform_admin: Option<bool>,
     #[serde(default, deserialize_with = "present")]
     pub max_namespaces: Option<Option<usize>>,
+    #[serde(default)]
+    pub status: Option<String>,
 }
 
 fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -353,6 +365,7 @@ pub fn validate_ssh_key(key: &str) -> Result<(), String> {
 
 pub const MAX_VM_NAME_LEN: usize = 32;
 pub const MAX_NAMESPACE_NAME_LEN: usize = 32;
+pub const MAX_SNAPSHOT_NAME_LEN: usize = 32;
 
 fn validate_label(kind: &str, name: &str, max: usize) -> Result<(), String> {
     let explain = |what: &str| {
@@ -389,6 +402,10 @@ pub fn validate_vm_name(name: &str) -> Result<(), String> {
 
 pub fn validate_namespace_name(name: &str) -> Result<(), String> {
     validate_label("namespace", name, MAX_NAMESPACE_NAME_LEN)
+}
+
+pub fn validate_snapshot_name(name: &str) -> Result<(), String> {
+    validate_label("snapshot", name, MAX_SNAPSHOT_NAME_LEN)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -620,11 +637,13 @@ mod tests {
                 max_vms: 5,
                 max_vcpu: 8,
                 max_mem_mib: 8192,
+                max_disk_mib: 30720,
             },
             usage: UsageInfo {
                 vms: 2,
                 vcpu: 4,
                 mem_mib: 4096,
+                disk_mib: 20480,
             },
             namespace: Some("user".into()),
             platform_admin: false,
@@ -647,9 +666,19 @@ mod tests {
             UsageInfo {
                 vms: 0,
                 vcpu: 0,
-                mem_mib: 0
+                mem_mib: 0,
+                disk_mib: 0
             }
         );
+    }
+
+    #[test]
+    fn snapshot_names_validate() {
+        assert!(validate_snapshot_name("snap-1").is_ok());
+        assert!(validate_snapshot_name("").is_err());
+        assert!(validate_snapshot_name("Bad_Name").is_err());
+        assert!(validate_snapshot_name(&"a".repeat(33)).is_err());
+        assert!(validate_snapshot_name(&"a".repeat(32)).is_ok());
     }
 
     #[test]
@@ -657,6 +686,7 @@ mod tests {
         let mut vm = Vm {
             id: Uuid::nil(),
             name: "web".into(),
+            namespace: Some("acme".into()),
             image: "default".into(),
             vcpu: 2,
             memory_mib: 1024,
@@ -672,6 +702,7 @@ mod tests {
         for field in [
             "id",
             "name",
+            "namespace",
             "image",
             "vcpu",
             "memory_mib",
@@ -688,6 +719,7 @@ mod tests {
                 "{field} missing from the wire shape"
             );
         }
+        assert_eq!(v["namespace"], "acme");
         assert!(v["last_active_at"].is_null());
         vm.last_active_at = Some(time::from_unix(1_700_000_000));
         let v = serde_json::to_value(&vm).unwrap();
@@ -699,6 +731,7 @@ mod tests {
         let parsed: Vm = serde_json::from_str(wire).unwrap();
         assert_eq!(parsed.last_active_at, Some(time::from_unix(1_700_000_000)));
         assert_eq!(parsed.status, VmStatus::Running);
+        assert_eq!(parsed.namespace, None, "legacy wire shapes still parse");
     }
 
     #[test]

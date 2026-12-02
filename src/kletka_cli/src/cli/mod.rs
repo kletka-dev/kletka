@@ -30,6 +30,7 @@ pub struct Cli {
     #[arg(short, long, global = true)]
     pub verbose: bool,
 
+    /// Namespace to operate in: `create` targets it, `ls` and VM lookups filter by it
     #[arg(short = 'N', long, global = true, value_name = "NAMESPACE")]
     pub namespace: Option<String>,
 

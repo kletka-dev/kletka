@@ -64,7 +64,8 @@ impl Client {
         let request = self
             .http
             .request(method, format!("{}{path}", self.url))
-            .bearer_auth(&self.token);
+            .bearer_auth(&self.token)
+            .header(kletka_types::SCOPE_HEADER, kletka_types::USER_SCOPE);
         match &self.namespace {
             Some(namespace) => request.header(kletka_types::NAMESPACE_HEADER, namespace),
             None => request,
@@ -97,7 +98,7 @@ impl Client {
     }
 
     pub async fn list(&self) -> CliResult<Vec<Vm>> {
-        self.json(self.request(Method::GET, "/v1/vms"), "list VMs")
+        self.json(self.request(Method::GET, "/v1/vms?all=true"), "list VMs")
             .await
     }
 
@@ -791,6 +792,7 @@ mod tests {
                         let vm = Vm {
                             id: Uuid::new_v4(),
                             name,
+                            namespace: None,
                             image: "default".into(),
                             vcpu: 2,
                             memory_mib: 1024,
@@ -932,6 +934,7 @@ mod tests {
         let vm = Vm {
             id: Uuid::nil(),
             name: "vm".into(),
+            namespace: None,
             image: "default".into(),
             vcpu: 1,
             memory_mib: 1,
@@ -998,6 +1001,7 @@ mod tests {
         let vm = Vm {
             id: Uuid::new_v4(),
             name: "vm".into(),
+            namespace: None,
             image: "default".into(),
             vcpu: 1,
             memory_mib: 1,

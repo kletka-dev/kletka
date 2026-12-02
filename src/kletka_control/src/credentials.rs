@@ -19,6 +19,8 @@ pub(crate) enum AuthError {
     PasswordUnset,
     #[error("wrong password")]
     WrongPassword,
+    #[error("account created; a platform admin must approve it before you can sign in")]
+    AwaitingApproval,
     #[error("database error: {0}")]
     Internal(String),
 }
@@ -30,6 +32,7 @@ impl AuthError {
             Self::EmailTaken => axum::http::StatusCode::CONFLICT,
             Self::UnknownEmail => axum::http::StatusCode::NOT_FOUND,
             Self::PasswordUnset | Self::WrongPassword => axum::http::StatusCode::UNAUTHORIZED,
+            Self::AwaitingApproval => axum::http::StatusCode::FORBIDDEN,
             Self::Internal(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -94,6 +97,7 @@ pub(crate) async fn signup(
     password: Option<&str>,
     meta: &RequestMeta,
     via: Option<&str>,
+    require_approval: bool,
 ) -> Result<AuthResponse, AuthError> {
     let email = email.trim().to_string();
     if !valid_email(&email) {
@@ -109,12 +113,18 @@ pub(crate) async fn signup(
     }
     let hash = hash_blocking(password).await?;
     let user_id = Uuid::new_v4();
+    let status = if require_approval {
+        "pending"
+    } else {
+        "active"
+    };
     let insert = crate::db::query(
-        "INSERT INTO users (id, email, password_hash, created_at) VALUES (?, ?, ?, ?)",
+        "INSERT INTO users (id, email, password_hash, status, created_at) VALUES (?, ?, ?, ?, ?)",
     )
     .bind(user_id.to_string())
     .bind(&email)
     .bind(&hash)
+    .bind(status)
     .bind(crate::db::now())
     .execute(db)
     .await;
@@ -125,8 +135,13 @@ pub(crate) async fn signup(
     crate::namespaces::ensure_personal(db, &user_id, &email)
         .await
         .map_err(|err| AuthError::Internal(err.message))?;
+    let event = audit_event(user_id, "account.signup", meta, via);
+    if require_approval {
+        audit::record(db, event.detail(serde_json::json!({ "pending": true }))).await;
+        return Err(AuthError::AwaitingApproval);
+    }
     let token = mint_token(db, &user_id).await?;
-    audit::record(db, audit_event(user_id, "account.signup", meta, via)).await;
+    audit::record(db, event).await;
     Ok(AuthResponse { user_id, token })
 }
 
@@ -139,12 +154,12 @@ pub(crate) async fn login(
 ) -> Result<AuthResponse, AuthError> {
     let email = email.trim().to_string();
     let password = password.map(str::to_string).unwrap_or_default();
-    let row: Option<(String, Option<String>)> =
-        crate::db::query_as("SELECT id, password_hash FROM users WHERE email = ?")
+    let row: Option<(String, Option<String>, String)> =
+        crate::db::query_as("SELECT id, password_hash, status FROM users WHERE email = ?")
             .bind(&email)
             .fetch_optional(db)
             .await?;
-    let Some((id, stored)) = row else {
+    let Some((id, stored, status)) = row else {
         let _ = tokio::task::spawn_blocking({
             let password = password.clone();
             move || password::dummy_verify(&password)
@@ -159,6 +174,10 @@ pub(crate) async fn login(
         .parse()
         .map_err(|_| AuthError::Internal("corrupt user id".into()))?;
     let event = audit_event(user_id, "account.login", meta, via);
+    if status == "pending" {
+        audit::record(db, event.denied()).await;
+        return Err(AuthError::AwaitingApproval);
+    }
     if !verify_blocking(password, stored).await? {
         audit::record(db, event.denied()).await;
         return Err(AuthError::WrongPassword);

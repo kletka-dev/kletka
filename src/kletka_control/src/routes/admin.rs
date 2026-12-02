@@ -1,5 +1,6 @@
 use axum::Json;
 use axum::extract::{FromRequestParts, Path, Query, State};
+use axum::http::StatusCode;
 use axum::http::request::Parts;
 use uuid::Uuid;
 
@@ -134,8 +135,9 @@ pub async fn user_audit(
 }
 
 pub(crate) async fn user_summaries(state: &AppState) -> ApiResult<Vec<UserSummary>> {
-    let rows: Vec<(String, String, i64, Option<i64>, i64, i64)> = crate::db::query_as(
-        "SELECT u.id, u.email, u.is_platform_admin, u.max_namespaces, u.created_at, \
+    type Row = (String, String, i64, Option<i64>, String, i64, i64);
+    let rows: Vec<Row> = crate::db::query_as(
+        "SELECT u.id, u.email, u.is_platform_admin, u.max_namespaces, u.status, u.created_at, \
                 (SELECT COUNT(*) FROM namespace_members m \
                    JOIN namespaces n ON n.id = m.namespace_id \
                   WHERE m.user_id = u.id AND m.role = 'owner' AND n.personal_user_id IS NULL) \
@@ -144,7 +146,7 @@ pub(crate) async fn user_summaries(state: &AppState) -> ApiResult<Vec<UserSummar
     .fetch_all(&state.db)
     .await?;
     rows.into_iter()
-        .map(|(id, email, flag, max, created, owned)| {
+        .map(|(id, email, flag, max, status, created, owned)| {
             Ok(UserSummary {
                 user_id: id
                     .parse()
@@ -153,6 +155,7 @@ pub(crate) async fn user_summaries(state: &AppState) -> ApiResult<Vec<UserSummar
                 email,
                 max_namespaces: max.map(|max| max.max(0) as usize),
                 namespaces_owned: owned.max(0) as usize,
+                status,
                 created_at: crate::db::timestamp(created),
             })
         })
@@ -181,6 +184,93 @@ pub async fn update_user(
         .find(|user| user.user_id == user_id)
         .map(Json)
         .ok_or_else(|| ApiError::not_found("user vanished"))
+}
+
+pub async fn delete_user(
+    State(state): State<AppState>,
+    admin: AdminCaller,
+    meta: RequestMeta,
+    Path(key): Path<String>,
+) -> ApiResult<StatusCode> {
+    let (user_id, _) = namespaces::user_by_key(&state.db, &key).await?;
+    apply_user_delete(&state, &admin, &meta, user_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn apply_user_delete(
+    state: &AppState,
+    admin: &AdminCaller,
+    meta: &RequestMeta,
+    user_id: Uuid,
+) -> ApiResult<()> {
+    if admin.user_id() == Some(user_id) {
+        return Err(ApiError::bad_request(
+            "you cannot delete your own account; ask another platform admin",
+        ));
+    }
+    let (email,): (String,) = crate::db::query_as("SELECT email FROM users WHERE id = ?")
+        .bind(user_id.to_string())
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| ApiError::not_found("user not found"))?;
+    let mut tx = state.db.begin().await?;
+    let (vms,): (i64,) = crate::db::query_as(
+        "SELECT COUNT(*) FROM vms v JOIN namespaces n ON n.id = v.namespace_id \
+         WHERE n.personal_user_id = ?",
+    )
+    .bind(user_id.to_string())
+    .fetch_one(&mut *tx)
+    .await?;
+    if vms > 0 {
+        return Err(ApiError::conflict(format!(
+            "{email} still has {vms} VM(s) in their personal namespace; destroy them first"
+        )));
+    }
+    let (sole,): (i64,) = crate::db::query_as(
+        "SELECT COUNT(*) FROM namespaces n \
+         JOIN namespace_members m ON m.namespace_id = n.id \
+         WHERE m.user_id = ? AND m.role = 'owner' AND n.personal_user_id IS NULL \
+         AND NOT EXISTS (SELECT 1 FROM namespace_members o \
+             WHERE o.namespace_id = n.id AND o.role = 'owner' AND o.user_id != ?)",
+    )
+    .bind(user_id.to_string())
+    .bind(user_id.to_string())
+    .fetch_one(&mut *tx)
+    .await?;
+    if sole > 0 {
+        return Err(ApiError::conflict(format!(
+            "{email} is the only owner of {sole} shared namespace(s); promote another owner first"
+        )));
+    }
+    crate::db::query("DELETE FROM tokens WHERE user_id = ?")
+        .bind(user_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    crate::db::query("DELETE FROM oauth_accounts WHERE user_id = ?")
+        .bind(user_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    crate::db::query("DELETE FROM sessions WHERE created_by = ?")
+        .bind(user_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    crate::db::query("DELETE FROM jobs WHERE user_id = ?")
+        .bind(user_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    crate::db::query("DELETE FROM users WHERE id = ?")
+        .bind(user_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    audit::record(
+        &state.db,
+        Event::user(user_id, "account.delete", meta)
+            .actor(Actor::Admin)
+            .detail(serde_json::json!({ "email": email, "by": admin.label() })),
+    )
+    .await;
+    Ok(())
 }
 
 pub(crate) async fn apply_user_update(
@@ -220,6 +310,26 @@ pub(crate) async fn apply_user_update(
             Event::user(user_id, "account.namespace_allowance", meta)
                 .actor(Actor::Admin)
                 .detail(serde_json::json!({ "max_namespaces": max, "by": admin.label() })),
+        )
+        .await;
+    }
+    if let Some(status) = &req.status {
+        let status = status.trim();
+        if !matches!(status, "active" | "pending") {
+            return Err(ApiError::bad_request(
+                "status must be 'active' or 'pending'",
+            ));
+        }
+        crate::db::query("UPDATE users SET status = ? WHERE id = ?")
+            .bind(status)
+            .bind(user_id.to_string())
+            .execute(&state.db)
+            .await?;
+        audit::record(
+            &state.db,
+            Event::user(user_id, "account.approval", meta)
+                .actor(Actor::Admin)
+                .detail(serde_json::json!({ "status": status, "by": admin.label() })),
         )
         .await;
     }
