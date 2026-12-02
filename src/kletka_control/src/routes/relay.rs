@@ -6,7 +6,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use kletka_types::{
-    MAX_FILE_PULL_BYTES, MAX_FILE_PUSH_BYTES, MAX_SESSIONS_PER_USER, MAX_SESSIONS_PER_VM,
+    MAX_FILE_PULL_BYTES, MAX_SESSIONS_PER_USER, MAX_SESSIONS_PER_VM, MAX_UPLOAD_CHUNK_BYTES,
     RelayLimits, SESSION_IDLE_TIMEOUT_SECS, SESSION_ROW_TTL_SECS, SessionHeader, SessionKind,
 };
 use uuid::Uuid;
@@ -477,14 +477,12 @@ pub async fn proxy(
     relay(state, user, meta, id, ExpectedKind::Proxy, ws).await
 }
 
-pub async fn file_push(
+pub async fn file_push_start(
     State(state): State<AppState>,
     user: UserContext,
     meta: RequestMeta,
     Path(id): Path<String>,
-    Query(query): Query<FilePushQuery>,
-    _headers: HeaderMap,
-    body: axum::body::Body,
+    Query(query): Query<FilePushStartQuery>,
 ) -> ApiResult<Response> {
     let kind = SessionKind::FilePush {
         dst: query.dst.clone(),
@@ -492,14 +490,12 @@ pub async fn file_push(
     };
     let placement = check_and_record(&state, &user, &id, &kind).await?;
     audit_file(&state, &user, &meta, &placement, &kind, query.sudo).await;
-    let bytes = axum::body::to_bytes(body, MAX_FILE_PUSH_BYTES)
-        .await
-        .map_err(|_| ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "file exceeds 256 MiB cap"))?;
     let mut url = format!(
-        "{}/internal/file/push?vm={}&dst={}",
+        "{}/internal/file/push/start?vm={}&dst={}&size={}",
         placement.node_addr.trim_end_matches('/'),
         kletka_types::urlencode(&placement.vm_id),
         kletka_types::urlencode(&query.dst),
+        query.size,
     );
     if query.sudo {
         url.push_str("&sudo=true");
@@ -512,8 +508,6 @@ pub async fn file_push(
         .http
         .post(&url)
         .header("x-node-secret", &placement.secret)
-        .header("content-type", "application/octet-stream")
-        .body(bytes.to_vec())
         .send()
         .await
         .map_err(|e| ApiError::internal(format!("node unreachable: {e}")))?;
@@ -527,12 +521,140 @@ pub async fn file_push(
         vm = %id,
         node = %placement.node_id,
         user = %user.user_id,
-        up = bytes.len(),
+        size = query.size,
+        status = %status,
+        "file push staged"
+    );
+    Ok(forward_node_response(status, body))
+}
+
+pub async fn file_push_chunk(
+    State(state): State<AppState>,
+    user: UserContext,
+    Path(id): Path<String>,
+    Query(query): Query<FilePushChunkQuery>,
+    body: axum::body::Body,
+) -> ApiResult<Response> {
+    let placement = resolve_placement(&state, &user, &id).await?;
+    let bytes = axum::body::to_bytes(body, MAX_UPLOAD_CHUNK_BYTES)
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "upload chunk exceeds the maximum chunk size",
+            )
+        })?;
+    let url = format!(
+        "{}/internal/file/push/chunk?vm={}&upload={}",
+        placement.node_addr.trim_end_matches('/'),
+        kletka_types::urlencode(&placement.vm_id),
+        kletka_types::urlencode(&query.upload),
+    );
+    let res = state
+        .provisioner
+        .http
+        .post(&url)
+        .header("x-node-secret", &placement.secret)
+        .header("content-type", "application/octet-stream")
+        .body(bytes)
+        .send()
+        .await
+        .map_err(|e| ApiError::internal(format!("node unreachable: {e}")))?;
+    let status = res.status();
+    let body = res
+        .bytes()
+        .await
+        .map_err(|e| ApiError::internal(format!("node read: {e}")))?;
+    Ok(forward_node_response(status, body))
+}
+
+pub async fn file_push_finish(
+    State(state): State<AppState>,
+    user: UserContext,
+    Path(id): Path<String>,
+    Query(query): Query<FilePushFinishQuery>,
+) -> ApiResult<Response> {
+    let placement = resolve_placement(&state, &user, &id).await?;
+    let url = format!(
+        "{}/internal/file/push/finish?vm={}&upload={}",
+        placement.node_addr.trim_end_matches('/'),
+        kletka_types::urlencode(&placement.vm_id),
+        kletka_types::urlencode(&query.upload),
+    );
+    let res = state
+        .provisioner
+        .http
+        .post(&url)
+        .header("x-node-secret", &placement.secret)
+        .send()
+        .await
+        .map_err(|e| ApiError::internal(format!("node unreachable: {e}")))?;
+    let status = res.status();
+    let body = res
+        .bytes()
+        .await
+        .map_err(|e| ApiError::internal(format!("node read: {e}")))?;
+    tracing::info!(
+        session = %placement.session_id,
+        vm = %id,
+        node = %placement.node_id,
+        user = %user.user_id,
         status = %status,
         "file push relayed"
     );
+    Ok(forward_node_response(status, body))
+}
+
+pub async fn file_push_abort(
+    State(state): State<AppState>,
+    user: UserContext,
+    Path(id): Path<String>,
+    Query(query): Query<FilePushAbortQuery>,
+) -> ApiResult<Response> {
+    let placement = resolve_placement(&state, &user, &id).await?;
+    let url = format!(
+        "{}/internal/file/push/abort?vm={}&upload={}",
+        placement.node_addr.trim_end_matches('/'),
+        kletka_types::urlencode(&placement.vm_id),
+        kletka_types::urlencode(&query.upload),
+    );
+    let res = state
+        .provisioner
+        .http
+        .post(&url)
+        .header("x-node-secret", &placement.secret)
+        .send()
+        .await
+        .map_err(|e| ApiError::internal(format!("node unreachable: {e}")))?;
+    let status = res.status();
+    let body = res
+        .bytes()
+        .await
+        .map_err(|e| ApiError::internal(format!("node read: {e}")))?;
+    Ok(forward_node_response(status, body))
+}
+
+async fn resolve_placement(
+    state: &AppState,
+    user: &UserContext,
+    vm_key: &str,
+) -> ApiResult<Placement> {
+    let vm = find_vm(&state.db, user, vm_key).await?;
+    let (node_id, node_addr, secret) = resolve_target(state, &vm).await?;
+    Ok(Placement {
+        session_id: Uuid::nil(),
+        vm_id: vm.id,
+        node_id,
+        node_addr,
+        vm_name: vm.name,
+        namespace_id: vm.namespace_id,
+        secret,
+    })
+}
+
+fn forward_node_response(status: reqwest::StatusCode, body: axum::body::Bytes) -> Response {
     let axum_status = crate::k8s::http_status(status.as_u16());
-    Ok((axum_status, headers_out(), body.to_vec()).into_response())
+    (axum_status, headers_out(), body.to_vec()).into_response()
 }
 
 async fn audit_file(
@@ -592,7 +714,7 @@ pub async fn file_pull(
     {
         return Err(ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
-            "file exceeds 256 MiB cap",
+            kletka_types::FILE_TRANSFER_CAP_MESSAGE,
         ));
     }
     let content_type = res
@@ -621,12 +743,28 @@ pub async fn file_pull(
 }
 
 #[derive(Debug, serde::Deserialize)]
-pub struct FilePushQuery {
+pub struct FilePushStartQuery {
     pub dst: String,
+    pub size: u64,
     #[serde(default)]
     pub sudo: bool,
     #[serde(default)]
     pub mode: Option<u32>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct FilePushChunkQuery {
+    pub upload: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct FilePushFinishQuery {
+    pub upload: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct FilePushAbortQuery {
+    pub upload: String,
 }
 
 #[derive(Debug, serde::Deserialize)]

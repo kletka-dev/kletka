@@ -189,10 +189,25 @@ document.getElementById('push-run').onclick = async () => {
   const st = document.getElementById('push-status');
   if (!f) { st.textContent = 'pick a file first'; return; }
   st.textContent = 'pushing…';
-  const res = await fetch('/v1/vms/' + VM_ID + '/file/push?dst=' + encodeURIComponent(dst), {
-    method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: f,
-  });
-  st.textContent = res.ok ? 'pushed ' + f.name + ' → ' + dst : 'push failed (' + res.status + '): ' + (await res.text());
+  const base = '/v1/vms/' + VM_ID + '/file/push';
+  try {
+    const start = await fetch(base + '/start?dst=' + encodeURIComponent(dst) + '&size=' + f.size, { method: 'POST' });
+    if (!start.ok) throw new Error('start failed (' + start.status + '): ' + (await start.text()));
+    const { upload } = await start.json();
+    const CHUNK = 8 * 1024 * 1024;
+    for (let offset = 0; offset < f.size; offset += CHUNK) {
+      const res = await fetch(base + '/chunk?upload=' + encodeURIComponent(upload), {
+        method: 'POST', headers: { 'Content-Type': 'application/octet-stream' },
+        body: f.slice(offset, Math.min(offset + CHUNK, f.size)),
+      });
+      if (!res.ok) throw new Error('chunk failed (' + res.status + '): ' + (await res.text()));
+    }
+    const finish = await fetch(base + '/finish?upload=' + encodeURIComponent(upload), { method: 'POST' });
+    if (!finish.ok) throw new Error('finish failed (' + finish.status + '): ' + (await finish.text()));
+    st.textContent = 'pushed ' + f.name + ' → ' + dst;
+  } catch (err) {
+    st.textContent = 'push failed: ' + err.message;
+  }
 };
 document.getElementById('pull-run').onclick = async () => {
   const src = document.getElementById('pull-src').value;

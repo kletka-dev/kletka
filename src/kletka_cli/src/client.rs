@@ -1,4 +1,4 @@
-use std::io::{IsTerminal as _, Write as _};
+use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -398,22 +398,59 @@ impl Client {
         }
         if meta.len() > kletka_types::MAX_FILE_PUSH_BYTES as u64 {
             return Err(CliError::new(format!(
-                "'{}' is larger than the 256 MiB transfer limit",
+                "'{}' is larger than the 2 GiB transfer limit",
                 src.display()
             )));
         }
-        let bytes = std::fs::read(src)
-            .map_err(|err| io_error(format!("cannot read '{}'", src.display()), err))?;
-        let mut path = format!("/v1/vms/{}/file/push?dst={}", vm.id, urlencode(dst));
+        let base = format!("/v1/vms/{}/file/push", vm.id);
+        let mut start_path = format!(
+            "{base}/start?dst={}&size={}",
+            urlencode(dst),
+            meta.len()
+        );
         if sudo {
-            path.push_str("&sudo=true");
+            start_path.push_str("&sudo=true");
         }
-        let request = self
-            .request(Method::POST, &path)
-            .header("content-type", "application/octet-stream")
-            .body(bytes);
-        self.send(request, "upload the file").await?;
-        Ok(())
+        #[derive(serde::Deserialize)]
+        struct UploadStart {
+            upload: String,
+        }
+        let start: UploadStart = self
+            .json(self.request(Method::POST, &start_path), "start the upload")
+            .await?;
+        let chunk_path = format!("{base}/chunk?upload={}", urlencode(&start.upload));
+        let finish_path = format!("{base}/finish?upload={}", urlencode(&start.upload));
+        let abort_path = format!("{base}/abort?upload={}", urlencode(&start.upload));
+        let mut file =
+            std::fs::File::open(src).map_err(|err| io_error(format!("cannot read '{}'", src.display()), err))?;
+        let mut buf = vec![0u8; kletka_types::MAX_UPLOAD_CHUNK_BYTES];
+        let result: CliResult<()> = async {
+            loop {
+                let chunk = file
+                    .read(&mut buf)
+                    .map_err(|err| io_error(format!("cannot read '{}'", src.display()), err))?;
+                if chunk == 0 {
+                    break;
+                }
+                self.send(
+                    self.request(Method::POST, &chunk_path)
+                        .header("content-type", "application/octet-stream")
+                        .body(buf[..chunk].to_vec()),
+                    "upload the file",
+                )
+                .await?;
+            }
+            self.send(self.request(Method::POST, &finish_path), "finish the upload")
+                .await?;
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            let _ = self
+                .send(self.request(Method::POST, &abort_path), "abort the upload")
+                .await;
+        }
+        result
     }
 
     pub async fn file_pull(&self, vm: &Vm, src: &str, dst: &Path, sudo: bool) -> CliResult<()> {
@@ -919,5 +956,66 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.message.contains("no such file"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn file_push_streams_the_file_in_chunks() {
+        use axum::routing::post;
+
+        let chunks: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let finished: Arc<Mutex<bool>> = Arc::default();
+        let app = axum::Router::new()
+            .route(
+                "/v1/vms/{id}/file/push/start",
+                post(|| async { axum::Json(serde_json::json!({ "upload": "upload-1" })) }),
+            )
+            .route(
+                "/v1/vms/{id}/file/push/chunk",
+                post({
+                    let chunks = chunks.clone();
+                    move |body: axum::body::Bytes| {
+                        let chunks = chunks.clone();
+                        async move { chunks.lock().unwrap().extend_from_slice(&body) }
+                    }
+                }),
+            )
+            .route(
+                "/v1/vms/{id}/file/push/finish",
+                post({
+                    let finished = finished.clone();
+                    move || {
+                        let finished = finished.clone();
+                        async move { *finished.lock().unwrap() = true }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let src = std::env::temp_dir().join(format!("kletka-push-{}", Uuid::new_v4()));
+        std::fs::write(&src, b"push-me-in-chunks").unwrap();
+        let vm = Vm {
+            id: Uuid::new_v4(),
+            name: "vm".into(),
+            image: "default".into(),
+            vcpu: 1,
+            memory_mib: 1,
+            disk_mib: 0,
+            nat: true,
+            status: VmStatus::Running,
+            assigned_node: None,
+            idle_timeout_secs: 28_800,
+            idle_timeout_default: true,
+            last_active_at: None,
+        };
+        Client::new(format!("http://{addr}"), "tok")
+            .file_push(&vm, &src, "/dst/app.conf", false)
+            .await
+            .unwrap();
+
+        assert_eq!(chunks.lock().unwrap().as_slice(), b"push-me-in-chunks");
+        assert!(*finished.lock().unwrap());
+        let _ = std::fs::remove_file(&src);
     }
 }

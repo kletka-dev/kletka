@@ -73,6 +73,7 @@ async fn main() {
             node_secret: config.session_token.clone(),
             node_id: config.vm_id.to_string(),
             data_dir: config.data_dir.clone(),
+            uploads: crate::file::UploadRegistry::default(),
         },
         vm_id: config.vm_id,
         runtime: runtime.clone(),
