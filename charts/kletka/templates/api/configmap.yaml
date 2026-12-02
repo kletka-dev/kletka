@@ -24,7 +24,7 @@
   "KLETKA_K8S_NAMESPACE" .Values.namespaces.vms
   "KLETKA_VM_SERVICE_ACCOUNT" (include "kletka.vmServiceAccount" .)
   "KLETKA_VM_STORAGE_CLASS" .Values.vms.storageClass
-  "KLETKA_VM_AGENT_IMAGE" (include "kletka.image" (dict "image" .Values.vmAgent.image "root" .))
+  "KLETKA_DEFAULT_IMAGE" (include "kletka.defaultImage" .)
   "KLETKA_GUEST_IMAGES" (include "kletka.pairs" .Values.guestImageRefs)
   "KLETKA_GUEST_IMAGE_OVERLAY_BOOT" (include "kletka.pairs" .Values.guestImageOverlayBoot)
   "KLETKA_GUEST_IMAGES_CONFIGMAP" (printf "%s/%s" .Release.Namespace (include "kletka.guestImagesConfigMap" .))
@@ -44,6 +44,12 @@
   "KLETKA_NAMESPACE_DEFAULT_MAX_VCPU" (toString (int .Values.api.namespaces.defaultQuota.maxVcpu))
   "KLETKA_NAMESPACE_DEFAULT_MAX_MEM_MIB" (toString (int .Values.api.namespaces.defaultQuota.maxMemMib))
 }}
+{{- $agentImages := include "kletka.vmAgentImages" . }}
+{{- if $agentImages }}
+{{- $_ := set $config "KLETKA_VM_AGENT_IMAGES" $agentImages }}
+{{- else }}
+{{- $_ := set $config "KLETKA_VM_AGENT_IMAGE" (include "kletka.image" (dict "image" .Values.vmAgent.image "root" .)) }}
+{{- end }}
 {{- if not (has .Values.api.namespaces.creation (list "everyone" "admins")) }}
 {{- fail "api.namespaces.creation must be 'everyone' or 'admins'" }}
 {{- end }}

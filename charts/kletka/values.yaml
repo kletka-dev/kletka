@@ -108,6 +108,7 @@ vms:
     allowedDomains: []
 
 guestImages:
+  defaultName: "default"
   default: {}
 
 
@@ -163,6 +164,9 @@ imageBuilder:
   fullBuildDay: 7
   keepVersions: 3
   activeDeadlineSeconds: 7200
+  kernelSrcUrl: ""
+  kernelBuildImage: ""
+  fedoraImage: ""
   registry:
     push: ""
     pull: ""

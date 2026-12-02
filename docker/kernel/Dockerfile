@@ -1,28 +1,28 @@
-ARG FEDORA_VERSION=44
-FROM registry.fedoraproject.org/fedora:${FEDORA_VERSION} AS build
+ARG BUILD_IMAGE=debian:trixie-slim
+FROM ${BUILD_IMAGE} AS build
 
 ARG KERNEL_VERSION=7.3.6
+ARG KERNEL_SRC_URL=
 
-ARG KERNEL_CI_CONFIG=6.18
-ARG FC_CONFIG_BASE=https://raw.githubusercontent.com/firecracker-microvm/firecracker/main/resources/guest_configs
-
-RUN dnf install -y --setopt=install_weak_deps=False \
-        make gcc bc bison flex perl gawk cpio diffutils \
-        elfutils-libelf-devel openssl-devel \
-        tar xz curl findutils \
-    && dnf clean all
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      build-essential bc bison flex perl gawk cpio diffutils \
+      libelf-dev libssl-dev tar xz-utils curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
 
 RUN series="${KERNEL_VERSION%%.*}" \
-    && curl -fL -o linux.tar.xz \
-      "https://cdn.kernel.org/pub/linux/kernel/v${series}.x/linux-${KERNEL_VERSION}.tar.xz" \
+    && if [ -n "$KERNEL_SRC_URL" ]; then \
+         src="$KERNEL_SRC_URL"; \
+       else \
+         src="https://cdn.kernel.org/pub/linux/kernel/v${series}.x/linux-${KERNEL_VERSION}.tar.xz"; \
+       fi \
+    && curl -fL -o linux.tar.xz "$src" \
     && tar -xJf linux.tar.xz \
     && rm linux.tar.xz
 
-RUN curl -fL -o /tmp/ci.config \
-      "${FC_CONFIG_BASE}/microvm-kernel-ci-x86_64-${KERNEL_CI_CONFIG}.config"
-
+COPY microvm-kernel-ci-x86_64-6.18.config /tmp/ci.config
 COPY microvm-kletka.config /tmp/kletka.config
 
 RUN cd "linux-${KERNEL_VERSION}" \

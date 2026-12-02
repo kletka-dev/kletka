@@ -62,6 +62,7 @@ pub fn is_embedded_repo(repo: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::image::build::FIRECRACKER_CONFIG_FILE;
 
     #[test]
     fn extracts_the_full_docker_context() {
@@ -69,6 +70,12 @@ mod tests {
         let docker = repo.join("docker");
         assert!(docker.join("kernel/Dockerfile").is_file());
         assert!(docker.join("kernel/microvm-kletka.config").is_file());
+        assert!(
+            docker
+                .join(format!("kernel/{FIRECRACKER_CONFIG_FILE}"))
+                .is_file(),
+            "vendored firecracker config missing from embedded tree"
+        );
         assert!(docker.join("rootfs/Dockerfile").is_file());
         assert!(
             docker

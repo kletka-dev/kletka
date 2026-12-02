@@ -62,6 +62,15 @@ spec:
                 - { name: KLETKA_BUILDER_REGISTRY_TLS_VERIFY, value: {{ include "kletka.builderTlsVerify" . | quote }} }
                 - { name: KLETKA_BUILDER_REGISTRY_RETENTION, value: {{ include "kletka.builderRetention" . | quote }} }
                 - { name: KLETKA_BUILDER_VM_NAMESPACE, value: {{ .Values.namespaces.vms | quote }} }
+                {{- with $b.kernelSrcUrl }}
+                - { name: KLETKA_BUILDER_KERNEL_SRC_URL, value: {{ . | quote }} }
+                {{- end }}
+                {{- with $b.kernelBuildImage }}
+                - { name: KLETKA_BUILDER_KERNEL_BUILD_IMAGE, value: {{ . | quote }} }
+                {{- end }}
+                {{- with $b.fedoraImage }}
+                - { name: KLETKA_BUILDER_FEDORA_IMAGE, value: {{ . | quote }} }
+                {{- end }}
                 - name: KLETKA_BUILDER_CONFIGMAP
                   value: {{ printf "%s/%s" .Release.Namespace (include "kletka.guestImagesConfigMap" .) | quote }}
                 {{- with $b.seedRef }}

@@ -15,6 +15,9 @@ pub const ROOTFS_DOCKERFILE: &str = "docker/rootfs/Dockerfile";
 pub const KERNEL_DOCKERFILE_DIR: &str = "docker/kernel";
 pub const ROOTFS_DOCKERFILE_DIR: &str = "docker/rootfs";
 
+pub const FIRECRACKER_CONFIG_FILE: &str = "microvm-kernel-ci-x86_64-6.18.config";
+pub const DEFAULT_FEDORA_IMAGE: &str = "registry.fedoraproject.org/fedora";
+
 pub const OVERLAY_BASE_TAG: &str = "localhost/kletka-base:latest";
 pub const OVERLAY_SHA_LABEL: &str = "kletka.image.definition.sha256";
 
@@ -200,16 +203,23 @@ fn build_inner(
     } else {
         eprintln!("==> building kernel container ({engine})");
         let out = staging.join("kernel-out");
-        run(
-            Command::new(engine)
-                .arg("build")
-                .arg("--output")
-                .arg(format!("type=local,dest={}", out.display()))
-                .arg("-t")
-                .arg("kletka-kernel:dev")
-                .arg(repo.join(KERNEL_DOCKERFILE_DIR)),
-            "kernel container build",
-        )?;
+        let mut cmd = Command::new(engine);
+        cmd.arg("build")
+            .arg("--output")
+            .arg(format!("type=local,dest={}", out.display()))
+            .arg("-t")
+            .arg("kletka-kernel:dev");
+        for (name, value) in [
+            ("KERNEL_SRC_URL", kernel_src_url_override()),
+            ("BUILD_IMAGE", kernel_build_image_override()),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name, value?)))
+        {
+            cmd.arg("--build-arg").arg(format!("{name}={value}"));
+        }
+        cmd.arg(repo.join(KERNEL_DOCKERFILE_DIR));
+        run(&mut cmd, "kernel container build")?;
         fs::copy(out.join(KERNEL_FILE), staging.join(KERNEL_FILE))
             .map_err(|err| format!("kernel build produced no vmlinux: {err}"))?;
         let config_src = out.join("kernel.config");
@@ -245,6 +255,9 @@ fn build_inner(
         eprintln!("==> building rootfs container ({engine})");
         let mut cmd = Command::new(engine);
         cmd.arg("build").arg("-t").arg("kletka-rootfs:dev");
+        if let Some(fedora_image) = fedora_image_override() {
+            cmd.arg("--build-arg").arg(format!("FEDORA_IMAGE={fedora_image}"));
+        }
         if opts.rootfs_overlay.is_some() {
             cmd.arg("-t").arg(OVERLAY_BASE_TAG);
         }
@@ -474,6 +487,8 @@ pub fn hash_kernel_inputs(repo: &Path) -> Option<String> {
     for path in [
         dockerfile,
         repo.join(KERNEL_DOCKERFILE_DIR)
+            .join(FIRECRACKER_CONFIG_FILE),
+        repo.join(KERNEL_DOCKERFILE_DIR)
             .join("microvm-kletka.config"),
     ] {
         let Ok(bytes) = fs::read(&path) else {
@@ -598,7 +613,30 @@ fn git_info(repo: &Path) -> (Option<String>, bool) {
     (sha, dirty)
 }
 
+fn env_override(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+pub fn kernel_src_url_override() -> Option<String> {
+    env_override("KLETKA_BUILDER_KERNEL_SRC_URL")
+}
+
+pub fn kernel_build_image_override() -> Option<String> {
+    env_override("KLETKA_BUILDER_KERNEL_BUILD_IMAGE")
+}
+
+pub fn fedora_image_override() -> Option<String> {
+    env_override("KLETKA_BUILDER_FEDORA_IMAGE")
+}
+
 fn parse_base_image(dockerfile: &Path) -> Option<String> {
+    parse_base_image_with(dockerfile, fedora_image_override().as_deref())
+}
+
+fn parse_base_image_with(dockerfile: &Path, fedora_image: Option<&str>) -> Option<String> {
     let text = fs::read_to_string(dockerfile).ok()?;
     let mut arg_version = None;
     for line in text.lines() {
@@ -611,10 +649,12 @@ fn parse_base_image(dockerfile: &Path) -> Option<String> {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("FROM ") {
             let image = rest.split_whitespace().next()?;
-            if let Some(version) = &arg_version {
-                return Some(image.replace("${FEDORA_VERSION}", version));
-            }
-            return Some(image.to_string());
+            let image = match &arg_version {
+                Some(version) => image.replace("${FEDORA_VERSION}", version),
+                None => image.to_string(),
+            };
+            let fedora = fedora_image.unwrap_or(DEFAULT_FEDORA_IMAGE);
+            return Some(image.replace("${FEDORA_IMAGE}", fedora));
         }
     }
     None
@@ -677,13 +717,29 @@ mod tests {
         let df = dir.path().join("Dockerfile");
         fs::write(
             &df,
-            "ARG FEDORA_VERSION=44\nFROM registry.fedoraproject.org/fedora:${FEDORA_VERSION}\nRUN \
-             true\n",
+            "ARG FEDORA_VERSION=44\nARG FEDORA_IMAGE=registry.fedoraproject.org/fedora\nFROM \
+             ${FEDORA_IMAGE}:${FEDORA_VERSION}\nRUN true\n",
         )
         .unwrap();
         assert_eq!(
             parse_base_image(&df).as_deref(),
             Some("registry.fedoraproject.org/fedora:44")
+        );
+    }
+
+    #[test]
+    fn base_image_parse_uses_fedora_mirror_env() {
+        let dir = TempDir::new("build-base-mirror");
+        let df = dir.path().join("Dockerfile");
+        fs::write(
+            &df,
+            "ARG FEDORA_VERSION=44\nARG FEDORA_IMAGE=registry.fedoraproject.org/fedora\nFROM \
+             ${FEDORA_IMAGE}:${FEDORA_VERSION}\nRUN true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parse_base_image_with(&df, Some("mirror.example.com/fedora")).as_deref(),
+            Some("mirror.example.com/fedora:44")
         );
     }
 

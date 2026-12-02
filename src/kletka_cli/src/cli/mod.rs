@@ -48,7 +48,7 @@ pub enum Command {
     Create {
         name: Option<String>,
 
-        #[arg(short, long, default_value = "default")]
+        #[arg(short, long, default_value = "default", env = "KLETKA_DEFAULT_IMAGE")]
         image: String,
 
         #[arg(long, default_value_t = 2)]

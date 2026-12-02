@@ -495,7 +495,7 @@ impl VmRuntime {
         }
 
         let image = if params.image.trim().is_empty() {
-            "default".to_string()
+            kletka_types::default_image()
         } else {
             params.image.trim().to_string()
         };

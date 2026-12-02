@@ -44,6 +44,7 @@ pub(crate) const IMAGE_FLOOR_MIB: usize = 2048;
 #[derive(Debug, Clone)]
 pub struct K8sConfig {
     pub namespace: String,
+    pub default_image: String,
     pub vm_agent_images: BTreeMap<String, String>,
     pub guest_images: BTreeMap<String, String>,
     pub guest_image_overlay_boots: BTreeMap<String, bool>,
@@ -87,6 +88,7 @@ impl Default for K8sConfig {
     fn default() -> Self {
         Self {
             namespace: "kletka-vms".to_string(),
+            default_image: kletka_types::default_image(),
             vm_agent_images: BTreeMap::from([(
                 "default".to_string(),
                 "kletka-vm-agent:dev".to_string(),

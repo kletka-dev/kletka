@@ -143,6 +143,36 @@ false
 {{- toPrettyJson $defs -}}
 {{- end -}}
 
+{{- define "kletka.enabledGuestImages" -}}
+{{- $names := list -}}
+{{- range $name, $def := .Values.guestImages -}}
+{{- if and (kindIs "map" $def) (ne (toString (dig "enabled" true $def)) "false") -}}
+{{- $names = append $names $name -}}
+{{- end -}}
+{{- end -}}
+{{- toJson $names -}}
+{{- end -}}
+
+{{- define "kletka.defaultImage" -}}
+{{- $default := default "default" .Values.guestImages.defaultName -}}
+{{- $names := include "kletka.enabledGuestImages" . | fromJsonArray -}}
+{{- if $names -}}
+{{- if not (has $default $names) -}}
+{{- fail (printf "guestImages.defaultName=%q must name an enabled guest image (defined: %s)" $default (join ", " $names)) -}}
+{{- end -}}
+{{- end -}}
+{{- $default -}}
+{{- end -}}
+
+{{- define "kletka.vmAgentImages" -}}
+{{- $agent := include "kletka.image" (dict "image" .Values.vmAgent.image "root" .) -}}
+{{- $pairs := dict -}}
+{{- range $name := include "kletka.enabledGuestImages" . | fromJsonArray -}}
+{{- $_ := set $pairs $name $agent -}}
+{{- end -}}
+{{- include "kletka.pairs" $pairs -}}
+{{- end -}}
+
 {{- define "kletka.nodeProxyConf" -}}
 worker_processes 1;
 pid /tmp/nginx.pid;

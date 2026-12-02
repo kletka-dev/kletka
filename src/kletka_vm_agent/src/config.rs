@@ -50,7 +50,7 @@ impl Config {
             .unwrap_or_default();
         Ok(Self {
             vm_id,
-            image: env("KLETKA_VM_IMAGE").unwrap_or_else(|| "default".to_string()),
+            image: env("KLETKA_VM_IMAGE").unwrap_or_else(kletka_types::default_image),
             vcpu: env_parse("KLETKA_VM_VCPU")
                 .unwrap_or(2)
                 .clamp(1, kletka_types::MAX_VCPUS),

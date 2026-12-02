@@ -6,6 +6,15 @@ pub mod time;
 use time::Timestamp;
 
 pub const API_VERSION: &str = "v1";
+pub const DEFAULT_IMAGE: &str = "default";
+
+pub fn default_image() -> String {
+    std::env::var("KLETKA_DEFAULT_IMAGE")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_IMAGE.to_string())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {
@@ -26,7 +35,7 @@ impl Default for VmSpec {
     fn default() -> Self {
         Self {
             name: String::new(),
-            image: "default".to_string(),
+            image: default_image(),
             vcpu: 2,
             memory_mib: 1024,
             disk_mib: 0,

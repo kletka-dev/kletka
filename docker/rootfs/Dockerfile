@@ -1,10 +1,11 @@
 ARG FEDORA_VERSION=44
-FROM registry.fedoraproject.org/fedora:${FEDORA_VERSION}
+ARG FEDORA_IMAGE=registry.fedoraproject.org/fedora
+FROM ${FEDORA_IMAGE}:${FEDORA_VERSION}
 
 ARG FEDORA_VERSION=44
 
 ARG KLETKA_UPDATE=0
-LABEL org.opencontainers.image.base.name="registry.fedoraproject.org/fedora:${FEDORA_VERSION}"
+LABEL org.opencontainers.image.base.name="${FEDORA_IMAGE}:${FEDORA_VERSION}"
 LABEL kletka.update="${KLETKA_UPDATE}"
 
 RUN dnf install -y --setopt=install_weak_deps=False \

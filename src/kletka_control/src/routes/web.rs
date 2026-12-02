@@ -124,6 +124,7 @@ struct VmsPage {
     pending_count: usize,
     failed_count: usize,
     stopped_count: usize,
+    default_image: String,
 }
 
 fn status_counts(vms: &[VmView]) -> (usize, usize, usize, usize) {
@@ -301,6 +302,7 @@ async fn vms_page_error(
         pending_count,
         failed_count,
         stopped_count,
+        default_image: state.provisioner.config.default_image.clone(),
     })
 }
 
@@ -475,6 +477,7 @@ pub async fn vms_page(State(state): State<AppState>, headers: HeaderMap) -> Resp
         pending_count,
         failed_count,
         stopped_count,
+        default_image: state.provisioner.config.default_image.clone(),
     })
 }
 
