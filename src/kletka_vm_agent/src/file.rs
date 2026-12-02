@@ -318,6 +318,13 @@ async fn push_chunk(
             return json_error(StatusCode::PAYLOAD_TOO_LARGE, FILE_TRANSFER_CAP_MESSAGE);
         }
     }
+    if file.flush().await.is_err() {
+        state.uploads.discard(&query.upload).await;
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "cannot stage the upload chunk",
+        );
+    }
     state.uploads.advance(&query.upload, appended as usize).await;
     json_ok(serde_json::json!({ "received": received + appended }))
 }
