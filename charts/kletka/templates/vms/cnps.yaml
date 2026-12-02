@@ -1,4 +1,11 @@
 {{- if .Values.vms.networkPolicy.enabled }}
+{{- $mode := .Values.vms.networkPolicy.mode | default "blocklist" }}
+{{- if not (has $mode (list "blocklist" "allowlist")) }}
+{{- fail (printf "vms.networkPolicy.mode=%q must be blocklist or allowlist" $mode) }}
+{{- end }}
+{{- if and (eq $mode "blocklist") (or .Values.vms.networkPolicy.allowedCIDRs .Values.vms.networkPolicy.allowedDomains) }}
+{{- fail "vms.networkPolicy.allowedCIDRs/allowedDomains only apply in allowlist mode; set vms.networkPolicy.mode=allowlist" }}
+{{- end }}
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
@@ -38,6 +45,45 @@ spec:
             - port: "8081"
               protocol: TCP
 ---
+{{- if eq $mode "allowlist" }}
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: vm-egress-allowlist
+  namespace: {{ .Values.namespaces.vms }}
+  labels:
+    {{- include "kletka.labels" . | nindent 4 }}
+spec:
+  endpointSelector: {}
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: ANY
+          {{- if .Values.vms.networkPolicy.allowedDomains }}
+          rules:
+            dns:
+              - matchPattern: "*"
+          {{- end }}
+    {{- with .Values.vms.networkPolicy.allowedCIDRs }}
+    - toCIDR:
+        {{- toYaml . | nindent 8 }}
+    {{- end }}
+    {{- with .Values.vms.networkPolicy.allowedDomains }}
+    - toFQDNs:
+        {{- range . }}
+        {{- if contains "*" . }}
+        - matchPattern: {{ . | quote }}
+        {{- else }}
+        - matchName: {{ . | quote }}
+        {{- end }}
+        {{- end }}
+    {{- end }}
+{{- else }}
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
@@ -62,4 +108,5 @@ spec:
           except:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+{{- end }}
 {{- end }}

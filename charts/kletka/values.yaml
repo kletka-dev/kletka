@@ -95,6 +95,7 @@ vms:
   idleTimeoutSecs: 28800
   networkPolicy:
     enabled: true
+    mode: blocklist
     deniedCIDRs:
       - 10.0.0.0/8
       - 172.16.0.0/12
@@ -103,6 +104,8 @@ vms:
       - 100.64.0.0/10
       - 224.0.0.0/4
       - 240.0.0.0/4
+    allowedCIDRs: []
+    allowedDomains: []
 
 guestImages:
   default: {}
