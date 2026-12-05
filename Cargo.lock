@@ -1199,7 +1199,6 @@ dependencies = [
  "hyper-util",
  "log",
  "rustls",
- "rustls-native-certs",
  "tokio",
  "tokio-rustls",
  "tower-service",
@@ -1420,12 +1419,12 @@ dependencies = [
 
 [[package]]
 name = "jiff"
-version = "1.0.3"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "107f2e89536b6818514025f6787b0d94d819e54fe3b40365275fc753de485b3f"
+checksum = "379ed44bd4e16d3926160e2b3a78b79ca0952ef5c037f124f554842ba272ef92"
 dependencies = [
- "jiff-core 1.0.2",
- "jiff-static 1.0.3",
+ "jiff-core 1.1.0",
+ "jiff-static 1.1.0",
  "log",
  "portable-atomic",
  "portable-atomic-util",
@@ -1443,9 +1442,9 @@ dependencies = [
 
 [[package]]
 name = "jiff-core"
-version = "1.0.2"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d44c923edf2bf456a982253f1a9ee1f6e89e421dffd0065d9b9a581da0def58f"
+checksum = "0df46fc314b4f458aee614afcd8676ed6cb3637413aa359d47d2646cbc038b79"
 dependencies = [
  "log",
 ]
@@ -1464,11 +1463,11 @@ dependencies = [
 
 [[package]]
 name = "jiff-static"
-version = "1.0.3"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4996f71e569e3a3e32b925c28ef8f0027dc30bb1d594b33eeda409eea185f5c8"
+checksum = "27b729c549d3efb5855b3c80b0ee8ee1850d56330a127382fe2760965741c1f3"
 dependencies = [
- "jiff-core 1.0.2",
+ "jiff-core 1.1.0",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
@@ -1583,7 +1582,7 @@ dependencies = [
 
 [[package]]
 name = "kletka"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "fslock",
  "hex",
@@ -1601,7 +1600,7 @@ dependencies = [
 
 [[package]]
 name = "kletka_cli"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "axum",
  "clap",
@@ -1623,7 +1622,7 @@ dependencies = [
 
 [[package]]
 name = "kletka_control"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "argon2",
  "askama",
@@ -1653,10 +1652,10 @@ dependencies = [
 
 [[package]]
 name = "kletka_image_builder"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "axum",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "k8s-openapi",
  "kletka",
  "kletka_types",
@@ -1672,7 +1671,7 @@ dependencies = [
 
 [[package]]
 name = "kletka_runtime"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "kletka",
  "kletka_types",
@@ -1686,9 +1685,9 @@ dependencies = [
 
 [[package]]
 name = "kletka_types"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "serde",
  "serde_json",
  "uuid",
@@ -1696,7 +1695,7 @@ dependencies = [
 
 [[package]]
 name = "kletka_vm_agent"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "axum",
  "futures-util",
@@ -1718,9 +1717,9 @@ dependencies = [
 
 [[package]]
 name = "kube"
-version = "5.1.0"
+version = "5.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee2daae7debf056a191329a20b5ba6f6de6d437e87d14e586453633b3de04f7f"
+checksum = "f95e1a9107878bef32cfbe2e5e084584db832c9616df9981adc4673f9fb1c853"
 dependencies = [
  "k8s-openapi",
  "kube-client",
@@ -1730,9 +1729,9 @@ dependencies = [
 
 [[package]]
 name = "kube-client"
-version = "5.1.0"
+version = "5.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23c0cbc565d35cd1e1997537a22d386abedc62cc2e7e70f91c08f9928012d845"
+checksum = "703ee17477c86501627e83492895c06ab6fc2c55a319bb2fbc582ccae739ba67"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1767,9 +1766,9 @@ dependencies = [
 
 [[package]]
 name = "kube-core"
-version = "5.1.0"
+version = "5.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca27486a6fbf5e74ec7b411faf1d5bab8a3e489b93f958391c698f27d693014f"
+checksum = "b5e9a9aa533b2f4106ac1ac45e168bb452325eb9e918d57335444f60bef34ffc"
 dependencies = [
  "derive_more",
  "form_urlencoded",
@@ -1785,9 +1784,9 @@ dependencies = [
 
 [[package]]
 name = "kube-runtime"
-version = "5.1.0"
+version = "5.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa7b047ec6a5081f57fcd656308d640a9796d7684f56cc01a7a3131f92050478"
+checksum = "ca78d9eeb4674eb75e381e6a956e8a5005942928dec87de4db9ef9701af8a637"
 dependencies = [
  "ahash",
  "async-broadcast",
@@ -2801,9 +2800,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
