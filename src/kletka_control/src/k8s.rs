@@ -35,6 +35,9 @@ pub const ORPHANED_ANNOTATION: &str = "kletka.dev/orphaned";
 const TUN_RESOURCE: &str = "kletka.dev/tun";
 const AGENT_PORT: i32 = 8081;
 pub const SCHEDULING_SWEEP_INTERVAL_SECS: u64 = 60;
+const SWEEP_TIMEOUT_SECS: u64 = 60;
+const OBSERVER_RESTART_PAUSE_SECS: u64 = 5;
+pub const WATCH_STALL_SECS: u64 = 600;
 
 fn agent_url(addr: &str, path: &str) -> String {
     format!("http://{addr}:{AGENT_PORT}{path}")
@@ -1437,16 +1440,27 @@ impl K8sProvisioner {
                     namespace = %self.config.namespace,
                     "vm pod observer running"
                 );
-                let observer = tokio::spawn({
-                    let this = self.clone();
-                    let db = db.clone();
-                    async move {
-                        this.observe(db).await;
+                while gate.is_leader() {
+                    let mut observer = tokio::spawn({
+                        let this = self.clone();
+                        let db = db.clone();
+                        async move {
+                            this.observe(db).await;
+                        }
+                    });
+                    tokio::select! {
+                        _ = gate.lost() => {
+                            observer.abort();
+                            let _ = observer.await;
+                        }
+                        _ = &mut observer => {}
                     }
-                });
-                gate.lost().await;
-                observer.abort();
-                let _ = observer.await;
+                    if !gate.is_leader() {
+                        break;
+                    }
+                    tracing::warn!("vm pod observer exited; restarting it");
+                    tokio::time::sleep(Duration::from_secs(OBSERVER_RESTART_PAUSE_SECS)).await;
+                }
                 tracing::info!("vm pod observer stood down");
             }
         });
@@ -1461,19 +1475,39 @@ impl K8sProvisioner {
         let mut init_batch: Vec<(Uuid, String)> = Vec::new();
         let mut tick = tokio::time::interval(Duration::from_secs(SCHEDULING_SWEEP_INTERVAL_SECS));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let stall = Duration::from_secs(WATCH_STALL_SECS);
+        let mut stall_deadline = tokio::time::Instant::now() + stall;
         use kube::runtime::watcher::Event;
         loop {
             let event = tokio::select! {
-                event = futures_util::StreamExt::next(&mut stream) => match event {
-                    Some(Ok(event)) => event,
-                    Some(Err(err)) => {
-                        tracing::warn!(%err, "vm pod watcher error");
-                        continue;
+                event = futures_util::StreamExt::next(&mut stream) => {
+                    stall_deadline = tokio::time::Instant::now() + stall;
+                    match event {
+                        Some(Ok(event)) => event,
+                        Some(Err(err)) => {
+                            tracing::warn!(%err, "vm pod watcher error");
+                            continue;
+                        }
+                        None => break,
                     }
-                    None => break,
-                },
+                }
+                _ = tokio::time::sleep_until(stall_deadline) => {
+                    tracing::warn!(
+                        stall_secs = WATCH_STALL_SECS,
+                        "vm pod watcher went silent; rebuilding it"
+                    );
+                    break;
+                }
                 _ = tick.tick() => {
-                    self.sweep_unschedulable(&db).await;
+                    if tokio::time::timeout(
+                        Duration::from_secs(SWEEP_TIMEOUT_SECS),
+                        self.sweep_unschedulable(&db),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        tracing::warn!("scheduling sweep timed out");
+                    }
                     continue;
                 }
             };
