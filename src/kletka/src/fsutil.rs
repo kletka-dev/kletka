@@ -68,6 +68,32 @@ pub fn ext4_size(path: &Path) -> io::Result<u64> {
     Ok(block_count * block_size)
 }
 
+pub fn fsck_ext4(path: &Path) -> io::Result<()> {
+    let output = Command::new("e2fsck")
+        .args(["-f", "-p"])
+        .arg(path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+
+    if matches!(output.status.code(), Some(0) | Some(1)) {
+        return Ok(());
+    }
+
+    let report = [output.stdout, output.stderr]
+        .iter()
+        .map(|bytes| String::from_utf8_lossy(bytes).trim().to_owned())
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    Err(io::Error::other(format!(
+        "checking {} failed: {}",
+        path.display(),
+        report
+    )))
+}
+
 pub fn grow_ext4(path: &Path, target_bytes: u64) -> io::Result<()> {
     let current = ext4_size(path)?;
 
@@ -83,6 +109,8 @@ pub fn grow_ext4(path: &Path, target_bytes: u64) -> io::Result<()> {
     if target_bytes == current {
         return Ok(());
     }
+
+    fsck_ext4(path)?;
 
     let file = std::fs::OpenOptions::new().write(true).open(path)?;
     file.set_len(target_bytes)?;
@@ -162,7 +190,7 @@ mod tests {
     }
 
     fn have_e2fsprogs() -> bool {
-        ["mkfs.ext4", "resize2fs", "dumpe2fs"].iter().all(|binary| {
+        ["mkfs.ext4", "resize2fs", "dumpe2fs", "e2fsck"].iter().all(|binary| {
             std::env::var_os("PATH").is_some_and(|paths| {
                 std::env::split_paths(&paths).any(|dir| dir.join(binary).is_file())
             })
@@ -185,6 +213,36 @@ mod tests {
         assert!(status.success());
 
         path
+    }
+
+    fn have_debugfs() -> bool {
+        std::env::var_os("PATH").is_some_and(|paths| {
+            std::env::split_paths(&paths).any(|dir| dir.join("debugfs").is_file())
+        })
+    }
+
+    #[test]
+    fn grow_ext4_recovers_an_unclean_filesystem() {
+        if !have_e2fsprogs() || !have_debugfs() {
+            return;
+        }
+
+        let dir = TempDir::new("fsutil-grow-unclean");
+        let img = small_ext4(&dir, "disk.ext4");
+
+        let status = std::process::Command::new("debugfs")
+            .args(["-w", "-R", "ssv state 0"])
+            .arg(&img)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        grow_ext4(&img, 24 * 1024 * 1024).unwrap();
+        assert_eq!(ext4_size(&img).unwrap(), 24 * 1024 * 1024);
+
+        grow_ext4(&img, 24 * 1024 * 1024).unwrap();
     }
 
     #[test]

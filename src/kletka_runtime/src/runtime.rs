@@ -1971,7 +1971,7 @@ mod tests {
     }
 
     fn have_e2fsprogs() -> bool {
-        ["mkfs.ext4", "resize2fs", "dumpe2fs"].iter().all(|binary| {
+        ["mkfs.ext4", "resize2fs", "dumpe2fs", "e2fsck"].iter().all(|binary| {
             std::env::var_os("PATH").is_some_and(|paths| {
                 std::env::split_paths(&paths).any(|dir| dir.join(binary).is_file())
             })
