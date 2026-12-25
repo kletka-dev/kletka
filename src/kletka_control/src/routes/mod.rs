@@ -5,6 +5,8 @@ pub mod clone;
 pub mod images;
 pub mod namespaces;
 pub mod oauth;
+pub mod publish;
+pub mod published;
 pub mod relay;
 pub mod server;
 pub mod snapshots;

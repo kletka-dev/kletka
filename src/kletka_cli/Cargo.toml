@@ -22,6 +22,8 @@ futures-util = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+socket2 = { workspace = true }
+tar = { workspace = true }
 tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }
 tracing = { workspace = true }
@@ -30,3 +32,4 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 axum = { workspace = true }
+libc = "0.2"

@@ -342,6 +342,22 @@ pub struct CreateSnapshotRequest {
     pub memory: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishRequest {
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Publication {
+    pub name: String,
+    pub url: String,
+    pub port: u16,
+    #[serde(with = "time::rfc3339")]
+    pub created_at: Timestamp,
+}
+
+pub const MAX_PUBLICATIONS_PER_VM: usize = 10;
+
 pub const MAX_VM_DISK_MIB: usize = 1024 * 1024;
 pub const MAX_WIREGUARD_CONFIG_BYTES: usize = 64 * 1024;
 pub const GUEST_REF_ANNOTATION: &str = "kletka.dev/guest-ref";
@@ -518,6 +534,8 @@ pub const SESSION_IDLE_TIMEOUT_SECS: u64 = 60;
 pub const SESSION_MAX_SECS: u64 = 600;
 pub const MAX_SESSIONS_PER_VM: usize = 8;
 pub const MAX_SESSIONS_PER_USER: usize = 16;
+pub const MAX_PROXY_SESSIONS_PER_VM: usize = 128;
+pub const MAX_PROXY_SESSIONS_PER_USER: usize = 256;
 pub const MAX_SNAPSHOTS_PER_VM: usize = 5;
 pub const MAX_FILE_PUSH_BYTES: usize = 2 * 1024 * 1024 * 1024;
 pub const MAX_FILE_PULL_BYTES: usize = MAX_FILE_PUSH_BYTES;

@@ -68,6 +68,18 @@
 {{- if $oauth.steam.enabled }}
 {{- $_ := set $config "KLETKA_OAUTH_STEAM_ENABLED" "true" }}
 {{- end }}
+{{- with .Values.api.publish.domain }}
+{{- if not (has $.Values.api.publish.scheme (list "https" "http")) }}
+{{- fail "api.publish.scheme must be 'https' or 'http'" }}
+{{- end }}
+{{- if not (regexMatch "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$" .) }}
+{{- fail "api.publish.domain must be a bare lowercase domain such as apps.example.com" }}
+{{- end }}
+{{- if and $.Values.api.ingress.enabled (hasSuffix (printf ".%s" .) $.Values.api.ingress.host) }}
+{{- fail (printf "api.ingress.host must not be inside api.publish.domain (*.%s)" .) }}
+{{- end }}
+{{- $_ := set $config "KLETKA_PUBLISH_DOMAIN" (printf "%s://%s" $.Values.api.publish.scheme .) }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:

@@ -9,6 +9,7 @@ pub mod leader;
 pub mod namespaces;
 pub mod oauth;
 pub mod password;
+pub mod publish;
 pub mod quota;
 pub mod ratelimit;
 pub mod routes;
@@ -28,7 +29,27 @@ pub const VERSION: &str = match option_env!("KLETKA_VERSION") {
     None => "dev",
 };
 
+pub fn keep_alive(stream: &tokio::net::TcpStream) {
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(60))
+        .with_interval(std::time::Duration::from_secs(15))
+        .with_retries(4);
+    if let Err(err) = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive) {
+        tracing::debug!(%err, "cannot enable tcp keepalive");
+    }
+}
+
 pub fn router(state: AppState) -> Router {
+    let app = control_router(state.clone());
+    if state.publish.domain().is_none() {
+        return app;
+    }
+    Router::new()
+        .fallback(routes::published::dispatch)
+        .with_state(routes::published::Front { state, app })
+}
+
+fn control_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(routes::web::index))
         .route(
@@ -127,6 +148,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/vms/{id}/snapshots/{name}/rollback",
             post(routes::snapshots::rollback),
+        )
+        .route(
+            "/v1/vms/{id}/publish",
+            get(routes::publish::list).post(routes::publish::create),
+        )
+        .route(
+            "/v1/vms/{id}/publish/{key}",
+            axum::routing::delete(routes::publish::delete),
         )
         .route("/v1/vms/{id}/console", get(routes::relay::console))
         .route("/v1/vms/{id}/exec", get(routes::relay::exec))
@@ -287,10 +316,25 @@ fn flavor_asset(name: &str) -> Option<(&'static str, Vec<u8>)> {
 
 #[cfg(test)]
 mod tests {
-    use super::router;
+    use super::{keep_alive, router};
     use crate::testing::{TEST_PASSWORD, call, json_req, signup, test_state};
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+
+    #[tokio::test]
+    async fn accepted_connections_probe_for_dead_peers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        keep_alive(&stream);
+        let socket = socket2::SockRef::from(&stream);
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(
+            socket.tcp_keepalive_time().unwrap(),
+            std::time::Duration::from_secs(60)
+        );
+    }
 
     #[tokio::test]
     async fn healthz_is_unauthenticated() {

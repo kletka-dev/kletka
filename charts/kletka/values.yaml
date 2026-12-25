@@ -73,6 +73,23 @@ api:
     host: kletka.example.com
     annotations: {}
     tls: []
+  # Lets users publish a VM port at https://<random-name>.<domain>, open to anyone with the URL.
+  # Published apps are untrusted code. Prefer a registrable domain used for nothing else
+  # (e.g. kletka-apps.example, not apps.example.com next to kletka.example.com): on a shared
+  # parent domain an app can still set cookies in the browser that reach the panel.
+  # api.ingress.host must not be inside this domain.
+  # Requires a wildcard DNS record *.<domain> pointing at the ingress controller.
+  publish:
+    domain: ""
+    scheme: https
+    ingress:
+      enabled: true
+      className: ""
+      annotations: {}
+      # Needs a certificate for *.<domain>; with cert-manager that takes a DNS-01 issuer.
+      # - secretName: kletka-apps-tls
+      #   hosts: ["*.apps.example.com"]
+      tls: []
   resources:
     requests: { cpu: 100m, memory: 128Mi }
     limits: { cpu: "2", memory: 512Mi }

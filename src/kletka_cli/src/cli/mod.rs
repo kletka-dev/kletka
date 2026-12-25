@@ -187,6 +187,30 @@ pub enum Command {
         specs: Vec<String>,
     },
 
+    /// Publish a VM port at a public URL that anyone can open
+    Publish {
+        #[arg(short = 'n', long)]
+        name: Option<String>,
+
+        #[arg(value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
+
+    /// List the published ports of a VM
+    Published {
+        #[arg(short = 'n', long)]
+        name: Option<String>,
+    },
+
+    /// Take a published port offline
+    Unpublish {
+        #[arg(short = 'n', long)]
+        name: Option<String>,
+
+        #[arg(value_name = "PORT|PUBLISHED_NAME")]
+        target: String,
+    },
+
     Snapshot {
         #[arg(short = 'n', long, global = true)]
         name: Option<String>,
@@ -239,26 +263,78 @@ pub enum SnapshotCommand {
     },
 }
 
+macro_rules! copy_rules {
+    () => {
+        "\
+If DST is an existing folder or ends in '/', SRC is copied into it under its own name;
+otherwise DST is the new name. Missing parent folders are created. Copying onto an existing
+folder merges: same-named files are replaced, other files stay.
+A SRC ending in '/.' copies the contents of a folder rather than the folder itself.
+Folders keep their file modes, symlinks and empty folders; the transfer limit is 2 GiB."
+    };
+}
+
+const PUSH_HELP: &str = concat!(
+    copy_rules!(),
+    "
+
+Examples:
+  kletka file push notes.txt              to ~/notes.txt
+  kletka file push ./app /srv/app --sudo  to /srv/app, or /srv/app/app if /srv/app exists
+  kletka file push ./app/. /srv/app       merge the contents of ./app into /srv/app
+
+Quote paths that start with '~' ('~/app'), or your own shell expands them."
+);
+
+const PULL_HELP: &str = concat!(
+    copy_rules!(),
+    "
+
+Examples:
+  kletka file pull /etc/hosts             to ./hosts
+  kletka file pull /srv/app ./backup/     to ./backup/app
+  kletka file pull /srv/app/. ./app       merge the contents of /srv/app into ./app
+
+Quote paths that start with '~' ('~/app'), or your own shell expands them."
+);
+
 #[derive(Debug, Subcommand)]
 pub enum FileCommand {
-    #[command(alias = "put")]
+    /// Copy a local file or folder into the VM
+    #[command(alias = "put", after_help = PUSH_HELP)]
     Push {
-        #[arg(short, long)]
-        src: PathBuf,
-        #[arg(short, long)]
-        dst: String,
+        /// Local file or folder
+        #[arg(value_name = "SRC", required_unless_present = "src_flag", conflicts_with = "src_flag")]
+        src: Option<PathBuf>,
+        /// Path in the VM; relative paths start at the login user's home [default: the home folder]
+        #[arg(value_name = "DST", conflicts_with = "dst_flag")]
+        dst: Option<String>,
+        #[arg(short = 's', long = "src", value_name = "SRC", hide = true)]
+        src_flag: Option<PathBuf>,
+        #[arg(short = 'd', long = "dst", value_name = "DST", hide = true)]
+        dst_flag: Option<String>,
+        /// Write as root in the VM
         #[arg(long)]
         sudo: bool,
     },
-    #[command(alias = "get")]
+    /// Copy a file or folder out of the VM
+    #[command(alias = "get", after_help = PULL_HELP)]
     Pull {
-        #[arg(short, long)]
-        src: String,
-        #[arg(short, long)]
-        dst: PathBuf,
+        /// Path in the VM; relative paths start at the login user's home
+        #[arg(value_name = "SRC", required_unless_present = "src_flag", conflicts_with = "src_flag")]
+        src: Option<String>,
+        /// Local path [default: the current folder]
+        #[arg(value_name = "DST", conflicts_with = "dst_flag")]
+        dst: Option<PathBuf>,
+        #[arg(short = 's', long = "src", value_name = "SRC", hide = true)]
+        src_flag: Option<String>,
+        #[arg(short = 'd', long = "dst", value_name = "DST", hide = true)]
+        dst_flag: Option<PathBuf>,
+        /// Read as root in the VM
         #[arg(long)]
         sudo: bool,
     },
+    /// Edit a file of the VM in your local editor
     Edit {
         path: String,
         #[arg(long)]
@@ -473,6 +549,102 @@ mod tests {
         };
         assert_eq!(name.as_deref(), Some("my-vm"));
         assert!(matches!(command, SnapshotCommand::Rollback { snapshot } if snapshot == "clean"));
+    }
+
+    fn file_command(args: &[&str]) -> Result<(Option<String>, FileCommand), clap::Error> {
+        let cli = Cli::try_parse_from([&["kletka", "file"], args].concat())?;
+        let Command::File { name, command } = cli.command else {
+            panic!("file command expected");
+        };
+        Ok((name, command))
+    }
+
+    fn push_paths(args: &[&str]) -> Result<(String, Option<String>), clap::Error> {
+        match file_command(&[&["push"], args].concat())?.1 {
+            FileCommand::Push {
+                src,
+                dst,
+                src_flag,
+                dst_flag,
+                ..
+            } => Ok((
+                src.or(src_flag).unwrap().display().to_string(),
+                dst.or(dst_flag),
+            )),
+            other => panic!("push expected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn file_push_takes_positional_paths() {
+        let both = ("./app".to_string(), Some("/srv/app".to_string()));
+        assert_eq!(push_paths(&["./app", "/srv/app"]).unwrap(), both);
+        assert_eq!(push_paths(&["./app"]).unwrap(), ("./app".into(), None));
+
+        let (name, command) =
+            file_command(&["push", "a", "b", "--sudo", "-n", "my-vm"]).unwrap();
+        assert_eq!(name.as_deref(), Some("my-vm"));
+        assert!(matches!(command, FileCommand::Push { sudo: true, .. }));
+    }
+
+    #[test]
+    fn file_push_keeps_the_old_flags() {
+        let both = ("./app".to_string(), Some("/srv/app".to_string()));
+        for args in [
+            &["--src", "./app", "--dst", "/srv/app"][..],
+            &["-s", "./app", "-d", "/srv/app"],
+            &["./app", "--dst", "/srv/app"],
+        ] {
+            assert_eq!(push_paths(args).unwrap(), both, "{args:?}");
+        }
+        for args in [
+            &[][..],
+            &["--dst", "/srv/app"],
+            &["./app", "--src", "./other"],
+            &["./app", "/srv/app", "--dst", "/other"],
+            &["a", "b", "c"],
+        ] {
+            assert!(push_paths(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn file_pull_takes_positional_paths_and_flags() {
+        for args in [
+            &["pull", "/srv/app", "./app"][..],
+            &["get", "-s", "/srv/app", "-d", "./app"],
+            &["pull", "--src", "/srv/app", "--dst", "./app"],
+        ] {
+            let FileCommand::Pull {
+                src,
+                dst,
+                src_flag,
+                dst_flag,
+                sudo: false,
+            } = file_command(args).unwrap().1
+            else {
+                panic!("pull expected");
+            };
+            assert_eq!(src.or(src_flag).as_deref(), Some("/srv/app"));
+            assert_eq!(dst.or(dst_flag), Some(PathBuf::from("./app")));
+        }
+        assert!(file_command(&["pull", "/srv/app"]).is_ok());
+        assert!(file_command(&["pull"]).is_err());
+        assert!(file_command(&["pull", "/a", "--src", "/b"]).is_err());
+    }
+
+    #[test]
+    fn publish_takes_a_port_and_a_vm() {
+        let cli = Cli::try_parse_from(["kletka", "publish", "8080", "-n", "web"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Publish { name: Some(name), port: 8080 } if name == "web"
+        ));
+        for port in ["0", "70000", "http"] {
+            assert!(Cli::try_parse_from(["kletka", "publish", port]).is_err());
+        }
+        let cli = Cli::try_parse_from(["kletka", "unpublish", "calm-fox-x7k2m9qa"]).unwrap();
+        assert!(matches!(cli.command, Command::Unpublish { name: None, .. }));
     }
 
     #[test]

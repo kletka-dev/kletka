@@ -1,5 +1,7 @@
+use axum::serve::ListenerExt as _;
 use clap::{Parser, Subcommand};
 use kletka_control::k8s::K8sProvisioner;
+use kletka_control::publish::Publisher;
 use kletka_control::state::{AppState, Config};
 use kletka_control::{db, router};
 use std::sync::Arc;
@@ -37,6 +39,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("invalid auth configuration: {err}");
         return Err(err.into());
     }
+    let publish = config.publish.clone().and_then(|domain| {
+        if let Some(domain) = &domain {
+            domain.reject_control_url(&config.auth.oauth.public_url)?;
+        }
+        Ok(domain)
+    });
+    let publish = match publish {
+        Ok(domain) => domain,
+        Err(err) => {
+            eprintln!("invalid KLETKA_PUBLISH_DOMAIN: {err}");
+            return Err(err.into());
+        }
+    };
     let db = db::connect(&config.database_url).await?;
 
     match cli.command.unwrap_or(Command::Serve) {
@@ -55,11 +70,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 config.rate_limits.clone(),
                 config.namespaces.clone(),
                 config.auth.clone(),
-            );
+            )
+            .with_publisher(Publisher::new(publish));
             kletka_control::idle::spawn(state.clone(), gate);
 
             let app = router(state);
-            let listener = tokio::net::TcpListener::bind(config.bind).await?;
+            let listener = tokio::net::TcpListener::bind(config.bind)
+                .await?
+                .tap_io(|stream| kletka_control::keep_alive(stream));
             tracing::info!(addr = %config.bind, "kletka-control listening");
             axum::serve(
                 listener,

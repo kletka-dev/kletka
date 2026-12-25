@@ -7,6 +7,8 @@ use kletka_types::{
     AuditEvent,
     CreateVmRequest,
     ImageInfo,
+    Publication,
+    PublishRequest,
     SnapshotInfo,
     VersionInfo,
     Vm,
@@ -387,15 +389,34 @@ impl Client {
         Ok(())
     }
 
+    pub async fn publish(&self, vm: &Vm, port: u16) -> CliResult<Publication> {
+        let path = format!("/v1/vms/{}/publish", vm.id);
+        self.json(
+            self.request(Method::POST, &path)
+                .json(&PublishRequest { port }),
+            "publish the port",
+        )
+        .await
+    }
+
+    pub async fn publications(&self, vm: &Vm) -> CliResult<Vec<Publication>> {
+        let path = format!("/v1/vms/{}/publish", vm.id);
+        self.json(self.request(Method::GET, &path), "list published ports")
+            .await
+    }
+
+    pub async fn unpublish(&self, vm: &Vm, target: &str) -> CliResult<()> {
+        let path = format!("/v1/vms/{}/publish/{}", vm.id, urlencode(target));
+        self.send(self.request(Method::DELETE, &path), "unpublish the port")
+            .await?;
+        Ok(())
+    }
+
     pub async fn file_push(&self, vm: &Vm, src: &Path, dst: &str, sudo: bool) -> CliResult<()> {
         let meta = std::fs::metadata(src)
             .map_err(|err| io_error(format!("cannot read '{}'", src.display()), err))?;
         if meta.is_dir() {
-            return Err(CliError::new(format!(
-                "'{}' is a directory; only single files can be copied",
-                src.display()
-            ))
-            .hint("archive it first (e.g. `tar czf app.tgz app`), then push the archive"));
+            return Err(CliError::new(format!("'{}' is a directory", src.display())));
         }
         if meta.len() > kletka_types::MAX_FILE_PUSH_BYTES as u64 {
             return Err(CliError::new(format!(
@@ -403,12 +424,26 @@ impl Client {
                 src.display()
             )));
         }
+        let read_err = |err| io_error(format!("cannot read '{}'", src.display()), err);
+        let mut file = std::fs::File::open(src).map_err(read_err)?;
+        let mut buf = vec![0u8; kletka_types::MAX_UPLOAD_CHUNK_BYTES];
+        self.upload(vm, dst, meta.len(), sudo, async || {
+            let read = file.read(&mut buf).map_err(read_err)?;
+            Ok((read > 0).then(|| buf[..read].to_vec()))
+        })
+        .await
+    }
+
+    pub(crate) async fn upload(
+        &self,
+        vm: &Vm,
+        dst: &str,
+        size: u64,
+        sudo: bool,
+        mut next_chunk: impl AsyncFnMut() -> CliResult<Option<Vec<u8>>>,
+    ) -> CliResult<()> {
         let base = format!("/v1/vms/{}/file/push", vm.id);
-        let mut start_path = format!(
-            "{base}/start?dst={}&size={}",
-            urlencode(dst),
-            meta.len()
-        );
+        let mut start_path = format!("{base}/start?dst={}&size={size}", urlencode(dst));
         if sudo {
             start_path.push_str("&sudo=true");
         }
@@ -422,21 +457,12 @@ impl Client {
         let chunk_path = format!("{base}/chunk?upload={}", urlencode(&start.upload));
         let finish_path = format!("{base}/finish?upload={}", urlencode(&start.upload));
         let abort_path = format!("{base}/abort?upload={}", urlencode(&start.upload));
-        let mut file =
-            std::fs::File::open(src).map_err(|err| io_error(format!("cannot read '{}'", src.display()), err))?;
-        let mut buf = vec![0u8; kletka_types::MAX_UPLOAD_CHUNK_BYTES];
         let result: CliResult<()> = async {
-            loop {
-                let chunk = file
-                    .read(&mut buf)
-                    .map_err(|err| io_error(format!("cannot read '{}'", src.display()), err))?;
-                if chunk == 0 {
-                    break;
-                }
+            while let Some(chunk) = next_chunk().await? {
                 self.send(
                     self.request(Method::POST, &chunk_path)
                         .header("content-type", "application/octet-stream")
-                        .body(buf[..chunk].to_vec()),
+                        .body(chunk),
                     "upload the file",
                 )
                 .await?;
@@ -454,14 +480,17 @@ impl Client {
         result
     }
 
-    pub async fn file_pull(&self, vm: &Vm, src: &str, dst: &Path, sudo: bool) -> CliResult<()> {
+    pub(crate) async fn download(&self, vm: &Vm, src: &str, sudo: bool) -> CliResult<Response> {
         let mut path = format!("/v1/vms/{}/file/pull?src={}", vm.id, urlencode(src));
         if sudo {
             path.push_str("&sudo=true");
         }
-        let mut response = self
-            .send(self.request(Method::GET, &path), "download the file")
-            .await?;
+        self.send(self.request(Method::GET, &path), "download the file")
+            .await
+    }
+
+    pub async fn file_pull(&self, vm: &Vm, src: &str, dst: &Path, sudo: bool) -> CliResult<()> {
+        let mut response = self.download(vm, src, sudo).await?;
 
         let target = if dst.is_dir() {
             let name = Path::new(src)
@@ -629,6 +658,8 @@ pub(crate) fn status_error(status: StatusCode, body: &[u8], action: &str) -> Cli
         404 => {
             CliError::new(message.unwrap_or_else(|| "not found".into())).kind(ErrorKind::NotFound)
         }
+        429 => CliError::new(message.unwrap_or_else(|| "too many requests".into()))
+            .kind(ErrorKind::TooManyRequests),
         400..=499 => CliError::new(message.unwrap_or_else(|| format!("cannot {action}"))),
         _ => CliError::new(format!("the control plane could not {action}"))
             .hint("try again; if it keeps failing, ask an admin to check the control-plane logs"),

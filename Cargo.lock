@@ -810,6 +810,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1582,7 +1592,7 @@ dependencies = [
 
 [[package]]
 name = "kletka"
-version = "0.0.6"
+version = "0.1.0"
 dependencies = [
  "fslock",
  "hex",
@@ -1600,7 +1610,7 @@ dependencies = [
 
 [[package]]
 name = "kletka_cli"
-version = "0.0.6"
+version = "0.1.0"
 dependencies = [
  "axum",
  "clap",
@@ -1609,9 +1619,12 @@ dependencies = [
  "futures-util",
  "inquire",
  "kletka_types",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",
+ "socket2",
+ "tar",
  "thiserror",
  "tokio",
  "tokio-tungstenite 0.30.0",
@@ -1622,7 +1635,7 @@ dependencies = [
 
 [[package]]
 name = "kletka_control"
-version = "0.0.6"
+version = "0.1.0"
 dependencies = [
  "argon2",
  "askama",
@@ -1631,7 +1644,10 @@ dependencies = [
  "futures-util",
  "hex",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "k8s-openapi",
+ "kletka",
  "kletka_control",
  "kletka_types",
  "kube",
@@ -1640,6 +1656,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "sqlx",
  "thiserror",
  "tokio",
@@ -1652,7 +1669,7 @@ dependencies = [
 
 [[package]]
 name = "kletka_image_builder"
-version = "0.0.6"
+version = "0.1.0"
 dependencies = [
  "axum",
  "jiff 1.1.0",
@@ -1671,7 +1688,7 @@ dependencies = [
 
 [[package]]
 name = "kletka_runtime"
-version = "0.0.6"
+version = "0.1.0"
 dependencies = [
  "kletka",
  "kletka_types",
@@ -1685,7 +1702,7 @@ dependencies = [
 
 [[package]]
 name = "kletka_types"
-version = "0.0.6"
+version = "0.1.0"
 dependencies = [
  "jiff 1.1.0",
  "serde",
@@ -1695,7 +1712,7 @@ dependencies = [
 
 [[package]]
 name = "kletka_vm_agent"
-version = "0.0.6"
+version = "0.1.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -3158,6 +3175,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "tar"
+version = "0.4.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
+dependencies = [
+ "filetime",
+ "libc",
 ]
 
 [[package]]

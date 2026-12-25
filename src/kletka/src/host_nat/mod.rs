@@ -22,6 +22,7 @@ pub fn ssh_host_port(ssh_addr: Ipv4Addr) -> u16 {
 }
 
 const SLIRP_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const SLIRP_BUSY_RETRY: Duration = Duration::from_millis(5);
 
 const LOOPBACK_PREFIX: [u8; 3] = [127, 42, 0];
 const LOOPBACK_FIRST_HOST: u8 = 2;
@@ -44,12 +45,23 @@ impl SlirpClient {
         }
     }
 
+    async fn connect(&self) -> std::io::Result<UnixStream> {
+        loop {
+            match UnixStream::connect(&self.sock_path).await {
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    tokio::time::sleep(SLIRP_BUSY_RETRY).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
     async fn execute(
         &self,
         command: serde_json::Value,
     ) -> Result<serde_json::Value, FirecrackerError> {
         let future = async {
-            let mut stream = UnixStream::connect(&self.sock_path).await?;
+            let mut stream = self.connect().await?;
             stream
                 .write_all(serde_json::to_string(&command)?.as_bytes())
                 .await?;
@@ -425,6 +437,34 @@ mod tests {
             matches!(err, FirecrackerError::Api { status: 0, .. }),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn requests_wait_out_a_full_api_backlog() {
+        let dir = TempDir::new("slirp-busy");
+        let sock = dir.path().join("slirp.sock");
+        let socket = tokio::net::UnixSocket::new_stream().unwrap();
+        socket.bind(&sock).unwrap();
+        let listener = socket.listen(0).unwrap();
+        let queued = UnixStream::connect(&sock).await.unwrap();
+        let busy = UnixStream::connect(&sock).await.unwrap_err();
+        assert_eq!(busy.kind(), std::io::ErrorKind::WouldBlock);
+
+        let mut requests = tokio::task::JoinSet::new();
+        for _ in 0..32 {
+            let client = SlirpClient::new(&sock);
+            requests.spawn(async move {
+                client
+                    .add_hostfwd("tcp", Ipv4Addr::LOCALHOST, 1, GUEST_IP, 80)
+                    .await
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(queued);
+        tokio::spawn(serve(listener));
+        while let Some(result) = requests.join_next().await {
+            result.unwrap().unwrap();
+        }
     }
 
     #[tokio::test]

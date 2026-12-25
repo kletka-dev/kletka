@@ -16,8 +16,8 @@ use super::{
 };
 use crate::client::{self, Client};
 use crate::error::{CliError, CliResult, ErrorKind, io_error};
-use crate::{config, session};
-use kletka_types::{AccountInfo, CreateVmRequest, Vm, VmStatus};
+use crate::{config, session, transfer};
+use kletka_types::{AccountInfo, CreateVmRequest, Publication, Vm, VmStatus};
 
 pub(super) async fn dispatch(cli: &Cli) -> CliResult<ExitCode> {
     match &cli.command {
@@ -139,6 +139,9 @@ pub(super) async fn dispatch(cli: &Cli) -> CliResult<ExitCode> {
         Command::Quota => ctx.quota().await,
         Command::File { name, command } => ctx.file(name.clone(), command).await,
         Command::Proxy { name, bind, specs } => ctx.proxy(name.clone(), *bind, specs).await,
+        Command::Publish { name, port } => ctx.publish(name.clone(), *port).await,
+        Command::Published { name } => ctx.published(name.clone()).await,
+        Command::Unpublish { name, target } => ctx.unpublish(name.clone(), target).await,
         Command::Snapshot { name, command } => ctx.snapshot(name.clone(), command).await,
         Command::Login { .. } | Command::Logout | Command::Completions { .. } => unreachable!(),
     }
@@ -711,15 +714,49 @@ impl Ctx {
     }
 
     async fn file(&self, name: Option<String>, command: &FileCommand) -> CliResult<ExitCode> {
-        let vm = self.running(name).await?;
         match command {
-            FileCommand::Push { src, dst, sudo } => {
-                self.client.file_push(&vm, src, dst, *sudo).await?;
-                println!("copied '{}' to {}:{dst}", src.display(), vm.name);
+            FileCommand::Push {
+                src,
+                dst,
+                src_flag,
+                dst_flag,
+                sudo,
+            } => {
+                let src = src.as_ref().or(src_flag.as_ref()).expect("clap requires SRC");
+                let dst = dst.as_deref().or(dst_flag.as_deref());
+                let source = transfer::LocalSource::open(src, dst)?;
+                let vm = self.running(name).await?;
+                let copied = transfer::push(&self.client, &vm, source, dst, *sudo).await?;
+                copied.warn();
+                println!(
+                    "copied {}'{}' to {}:{}{}",
+                    copied.noun(),
+                    src.display(),
+                    vm.name,
+                    copied.target,
+                    copied.summary()
+                );
             }
-            FileCommand::Pull { src, dst, sudo } => {
-                self.client.file_pull(&vm, src, dst, *sudo).await?;
-                println!("copied {}:{src} to '{}'", vm.name, dst.display());
+            FileCommand::Pull {
+                src,
+                dst,
+                src_flag,
+                dst_flag,
+                sudo,
+            } => {
+                let src = src.as_ref().or(src_flag.as_ref()).expect("clap requires SRC");
+                let dst = dst.as_deref().or(dst_flag.as_deref());
+                transfer::check_pull(src, dst)?;
+                let vm = self.running(name).await?;
+                let copied = transfer::pull(&self.client, &vm, src, dst, *sudo).await?;
+                copied.warn();
+                println!(
+                    "copied {}{}:{src} to '{}'{}",
+                    copied.noun(),
+                    vm.name,
+                    copied.target,
+                    copied.summary()
+                );
             }
             FileCommand::Edit {
                 path,
@@ -727,6 +764,7 @@ impl Ctx {
                 force,
                 editor,
             } => {
+                let vm = self.running(name).await?;
                 self.file_edit(&vm, path, *create, *force, editor.clone())
                     .await?
             }
@@ -816,6 +854,42 @@ impl Ctx {
         println!("forwarding; press Ctrl-C to stop");
         session::serve_proxy(&self.client, vm.id, bind, &forwards).await?;
         Ok(ExitCode::SUCCESS)
+    }
+
+    async fn publish(&self, name: Option<String>, port: u16) -> CliResult<ExitCode> {
+        let vm = self.resolve(name).await?;
+        let publication = self.client.publish(&vm, port).await?;
+        self.output(&publication, || {
+            println!("{}", publication.url);
+            eprintln!("port {port} of VM '{}' is now open to anyone with this URL", vm.name);
+            if vm.status != VmStatus::Running {
+                eprintln!(
+                    "the VM is {}; the URL works once it runs (`kletka start -n {}`)",
+                    vm.status.as_str(),
+                    vm.name
+                );
+            }
+        })
+    }
+
+    async fn published(&self, name: Option<String>) -> CliResult<ExitCode> {
+        let vm = self.resolve(name).await?;
+        let publications = self.client.publications(&vm).await?;
+        self.output(&publications, || {
+            if publications.is_empty() {
+                println!("VM '{}' has no published ports", vm.name);
+            } else {
+                print!("{}", render_publications(&publications));
+            }
+        })
+    }
+
+    async fn unpublish(&self, name: Option<String>, target: &str) -> CliResult<ExitCode> {
+        let vm = self.resolve(name).await?;
+        self.client.unpublish(&vm, target).await?;
+        self.output(&serde_json::json!({ "unpublished": target }), || {
+            println!("unpublished '{target}' of VM '{}'", vm.name)
+        })
     }
 
     async fn snapshot(
@@ -962,6 +1036,19 @@ fn render_snapshots(snapshots: &[SnapshotInfo]) -> String {
     table
 }
 
+fn render_publications(publications: &[Publication]) -> String {
+    let mut table = format!("{:<6} {:<22} {}\n", "PORT", "CREATED", "URL");
+    for publication in publications {
+        table.push_str(&format!(
+            "{:<6} {:<22} {}\n",
+            publication.port,
+            kletka_types::time::display(publication.created_at),
+            publication.url,
+        ));
+    }
+    table
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1012,6 +1099,19 @@ mod tests {
         assert!(table.contains("clean"));
         assert!(table.contains("3M"), "{table}");
         assert!(table.contains("2023-11-14 22:13 UTC"), "{table}");
+    }
+
+    #[test]
+    fn publication_table_renders_port_and_url() {
+        let table = render_publications(&[Publication {
+            name: "calm-fox-x7k2m9qa".into(),
+            url: "https://calm-fox-x7k2m9qa.apps.example.com".into(),
+            port: 8080,
+            created_at: kletka_types::time::from_unix(1_700_000_000),
+        }]);
+        assert!(table.contains("8080"), "{table}");
+        assert!(table.contains("2023-11-14 22:13 UTC"), "{table}");
+        assert!(table.contains("https://calm-fox-x7k2m9qa.apps.example.com"), "{table}");
     }
 
     #[test]

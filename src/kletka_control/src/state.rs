@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use crate::k8s::{K8sConfig, K8sProvisioner};
 use crate::oauth::OAuthSettings;
+use crate::publish::{PublishDomain, Publisher};
 use crate::ratelimit::RateLimits;
 use kletka_types::QuotaInfo;
 
@@ -153,6 +154,7 @@ pub struct AppState {
     pub rate_limits: RateLimits,
     pub namespaces: Arc<NamespaceSettings>,
     pub auth: Arc<AuthSettings>,
+    pub publish: Arc<Publisher>,
 }
 
 impl AppState {
@@ -171,7 +173,13 @@ impl AppState {
             rate_limits,
             namespaces: Arc::new(namespaces),
             auth: Arc::new(auth),
+            publish: Arc::default(),
         }
+    }
+
+    pub fn with_publisher(mut self, publisher: Publisher) -> Self {
+        self.publish = Arc::new(publisher);
+        self
     }
 }
 
@@ -201,6 +209,7 @@ impl AppState {
                 require_approval: false,
                 oauth: OAuthSettings::default(),
             }),
+            publish: Arc::default(),
         }
     }
 }
@@ -214,6 +223,7 @@ pub struct Config {
     pub rate_limits: RateLimits,
     pub namespaces: NamespaceSettings,
     pub auth: AuthSettings,
+    pub publish: Result<Option<PublishDomain>, String>,
 }
 
 impl Config {
@@ -231,6 +241,7 @@ impl Config {
             rate_limits: RateLimits::from_env(),
             namespaces: NamespaceSettings::from_env(),
             auth: AuthSettings::from_env(),
+            publish: PublishDomain::from_env(),
         }
     }
 }

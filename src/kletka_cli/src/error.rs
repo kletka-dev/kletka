@@ -4,6 +4,7 @@ use std::fmt;
 pub enum ErrorKind {
     NotFound,
     Unauthorized,
+    TooManyRequests,
     Other,
 }
 

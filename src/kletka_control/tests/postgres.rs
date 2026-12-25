@@ -42,6 +42,7 @@ fn state(pool: sqlx::AnyPool) -> (AppState, Router) {
         rate_limits: RateLimits::disabled(),
         namespaces: Default::default(),
         auth: Default::default(),
+        publish: Default::default(),
     };
     let app = router(state.clone());
     (state, app)
@@ -458,4 +459,168 @@ async fn namespaces_members_and_quotas_over_postgres() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn session_pools_are_separate_over_postgres() {
+    use tokio_tungstenite::tungstenite::Error;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+    let pg = setup().await;
+    if pg.url.is_empty() {
+        return;
+    }
+    let pool = db::connect(&pg.url).await.unwrap();
+    let (state, app) = state(pool);
+    let (token, user_id) = signup(&app, &format!("pg-caps-{}@example.com", pg.suffix)).await;
+    let vm = Uuid::new_v4().to_string();
+    db::query(
+        "INSERT INTO vms (id, namespace_id, name, status, assigned_node, created_at) \
+         VALUES (?, ?, 'pg-caps', 'running', 'n', 0)",
+    )
+    .bind(vm.clone())
+    .bind(user_id.clone())
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let capped = async |op: &str| {
+        let mut request = format!("ws://{addr}/v1/vms/{vm}/{op}")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        match tokio_tungstenite::connect_async(request).await {
+            Err(Error::Http(response)) => response.status() == StatusCode::TOO_MANY_REQUESTS,
+            other => panic!("the test cluster has no nodes, got {other:?}"),
+        }
+    };
+    for (kind_json, count, full, free) in [
+        (
+            r#"{"kind":"exec","cmd":[],"pty":false}"#,
+            kletka_types::MAX_SESSIONS_PER_VM,
+            "exec",
+            "proxy",
+        ),
+        (
+            r#"{"kind":"proxy","tcp_port":0}"#,
+            kletka_types::MAX_PROXY_SESSIONS_PER_VM,
+            "proxy",
+            "exec",
+        ),
+    ] {
+        db::query("DELETE FROM sessions WHERE vm_id = ?")
+            .bind(vm.clone())
+            .execute(&state.db)
+            .await
+            .unwrap();
+        for _ in 0..count {
+            db::query(
+                "INSERT INTO sessions (id, vm_id, node_id, kind_json, created_by, expires_at) \
+                 VALUES (?, ?, 'n', ?, ?, ?)",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(vm.clone())
+            .bind(kind_json)
+            .bind(user_id.clone())
+            .bind(db::now() + 60)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        }
+        assert!(capped(full).await, "{full} pool is full");
+        assert!(!capped(free).await, "{free} pool is untouched");
+    }
+
+    db::query("DELETE FROM sessions WHERE vm_id = ?")
+        .bind(vm.clone())
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let upload = Uuid::new_v4().to_string();
+    db::query(
+        "INSERT INTO sessions (id, vm_id, node_id, kind_json, created_by, expires_at) \
+         VALUES (?, ?, 'n', ?, ?, ?)",
+    )
+    .bind(upload.clone())
+    .bind(vm.clone())
+    .bind(r#"{"kind":"file_push","dst":"/f","mode":null}"#)
+    .bind(user_id.clone())
+    .bind(db::now() + 60)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let uri = format!("/v1/vms/{vm}/file/push/abort?upload={upload}");
+    call(
+        router(state.clone()),
+        json_req("POST", &uri, Some(&token), serde_json::json!({})),
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let left: i64 = db::query_scalar("SELECT COUNT(*) FROM sessions WHERE vm_id = ?")
+                .bind(vm.clone())
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+            if left == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("an aborted push frees its slot");
+}
+
+#[tokio::test]
+async fn publications_are_idempotent_and_cascade_over_postgres() {
+    use kletka_control::publish::{PublishDomain, Publisher};
+
+    let pg = setup().await;
+    if pg.url.is_empty() {
+        return;
+    }
+    let pool = db::connect(&pg.url).await.unwrap();
+    let (state, _) = state(pool);
+    let state = state.with_publisher(Publisher::new(Some(
+        PublishDomain::parse("apps.example.com").unwrap(),
+    )));
+    let app = router(state.clone());
+    let (token, owner) = signup(&app, &format!("pg-publish-{}@example.com", pg.suffix)).await;
+    let vm_id = Uuid::new_v4().to_string();
+    db::query("INSERT INTO vms (id, namespace_id, name, status, created_at) VALUES (?, ?, 'web', 'running', 0)")
+        .bind(vm_id.clone())
+        .bind(owner)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+    let publish = || {
+        json_req(
+            "POST",
+            &format!("/v1/vms/{vm_id}/publish"),
+            Some(&token),
+            serde_json::json!({ "port": 8080 }),
+        )
+    };
+    let (first, second) = tokio::join!(call(app.clone(), publish()), call(app.clone(), publish()));
+    assert_eq!(first.0, StatusCode::OK, "{}", first.1);
+    assert_eq!(first, second);
+
+    db::query("DELETE FROM vms WHERE id = ?")
+        .bind(vm_id.clone())
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let left: i64 = db::query_scalar("SELECT COUNT(*) FROM publications WHERE vm_id = ?")
+        .bind(vm_id.clone())
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
 }

@@ -1,0 +1,39 @@
+{{- $publish := .Values.api.publish }}
+{{- if and $publish.domain $publish.ingress.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "kletka.apiName" . }}-publish
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kletka.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ include "kletka.apiName" . }}
+  {{- $defaults := dict
+    "nginx.ingress.kubernetes.io/proxy-body-size" "0"
+    "nginx.ingress.kubernetes.io/proxy-buffering" "off"
+    "nginx.ingress.kubernetes.io/proxy-request-buffering" "off"
+    "nginx.ingress.kubernetes.io/proxy-read-timeout" "3600"
+    "nginx.ingress.kubernetes.io/proxy-send-timeout" "3600"
+  }}
+  annotations:
+    {{- toYaml (mergeOverwrite $defaults ($publish.ingress.annotations | default (dict))) | nindent 4 }}
+spec:
+  {{- with $publish.ingress.className | default .Values.api.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- with $publish.ingress.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    - host: {{ printf "*.%s" $publish.domain | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "kletka.apiName" . }}
+                port:
+                  name: http
+{{- end }}
