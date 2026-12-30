@@ -1,88 +1,22 @@
 use askama::Template;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use serde::Deserialize;
 
 use crate::auth::{
     Identity, NAMESPACE_COOKIE, UserContext, clear_token_cookie, cookie_value, lookup_token,
-    set_token_cookie, token_from_headers,
+    session_cookie, set_token_cookie, token_from_headers,
 };
 use crate::credentials::{self, AuthError};
-use crate::routes::vms::{find_vm, list_owned, vm_wire};
+use crate::routes::web_view::sentence;
 use crate::state::AppState;
-use kletka_types::CreateVmRequest;
-
-struct VmView {
-    id: String,
-    name: String,
-    image: String,
-    vcpu: usize,
-    status: String,
-    node: Option<String>,
-    initial: String,
-    avatar_bg: String,
-    avatar_border: String,
-    avatar_fg: String,
-    memory_display: String,
-    disk_display: String,
-}
-
-fn mib_display(mib: usize) -> String {
-    if mib >= 1024 && mib.is_multiple_of(1024) {
-        format!("{} GB", mib / 1024)
-    } else {
-        format!("{mib} MiB")
-    }
-}
-
-fn avatar_palette(name: &str) -> (String, String, String) {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    const HUES: [u16; 8] = [150, 210, 260, 25, 330, 185, 90, 45];
-    let mut hasher = DefaultHasher::new();
-    name.hash(&mut hasher);
-    let hue = HUES[(hasher.finish() % HUES.len() as u64) as usize];
-    (
-        format!("hsl({hue} 45% 14%)"),
-        format!("hsl({hue} 40% 28%)"),
-        format!("hsl({hue} 75% 68%)"),
-    )
-}
-
-impl From<&kletka_types::Vm> for VmView {
-    fn from(vm: &kletka_types::Vm) -> Self {
-        let (avatar_bg, avatar_border, avatar_fg) = avatar_palette(&vm.name);
-        Self {
-            id: vm.id.to_string(),
-            name: vm.name.clone(),
-            image: vm.image.clone(),
-            vcpu: vm.vcpu,
-            status: vm.status.as_str().to_string(),
-            node: vm.assigned_node.clone(),
-            initial: vm
-                .name
-                .chars()
-                .next()
-                .map(|c| c.to_uppercase().to_string())
-                .unwrap_or_else(|| "?".into()),
-            avatar_bg,
-            avatar_border,
-            avatar_fg,
-            memory_display: mib_display(vm.memory_mib),
-            disk_display: if vm.disk_mib == 0 {
-                "—".into()
-            } else {
-                mib_display(vm.disk_mib)
-            },
-        }
-    }
-}
 
 #[derive(Template)]
 #[template(path = "login.html")]
 struct LoginPage {
     error: Option<String>,
+    email: String,
     password: bool,
     providers: Vec<ProviderButton>,
 }
@@ -91,9 +25,17 @@ struct LoginPage {
 #[template(path = "register.html")]
 struct RegisterPage {
     error: Option<String>,
+    email: String,
     password: bool,
     providers: Vec<ProviderButton>,
     require_approval: bool,
+}
+
+/// What a failed form shows to a browser that did not submit it through panel.js.
+#[derive(Template)]
+#[template(path = "error.html")]
+pub(crate) struct ErrorPage {
+    pub message: String,
 }
 
 pub(crate) struct ProviderButton {
@@ -112,22 +54,6 @@ pub(crate) fn provider_buttons(state: &AppState) -> Vec<ProviderButton> {
             label: provider.label(),
         })
         .collect()
-}
-
-#[derive(Template)]
-#[template(path = "vms.html")]
-struct VmsPage {
-    nav: Nav,
-    vms: Vec<VmView>,
-    error: Option<String>,
-    usage: Option<String>,
-    running_count: usize,
-    pending_count: usize,
-    failed_count: usize,
-    stopped_count: usize,
-    default_image: String,
-    images: Vec<kletka_types::ImageInfo>,
-    default_in_images: bool,
 }
 
 pub(crate) async fn list_images(state: &AppState) -> Vec<kletka_types::ImageInfo> {
@@ -155,62 +81,6 @@ pub(crate) async fn list_images(state: &AppState) -> Vec<kletka_types::ImageInfo
     images
 }
 
-fn status_counts(vms: &[VmView]) -> (usize, usize, usize, usize) {
-    let mut counts = (0, 0, 0, 0);
-    for vm in vms {
-        match vm.status.as_str() {
-            "running" => counts.0 += 1,
-            "pending" => counts.1 += 1,
-            "failed" => counts.2 += 1,
-            _ => counts.3 += 1,
-        }
-    }
-    counts
-}
-
-#[derive(Template)]
-#[template(path = "vms_table.html")]
-struct VmsTable {
-    vms: Vec<VmView>,
-}
-
-#[derive(Template)]
-#[template(path = "vm_detail.html")]
-struct VmDetailPage {
-    nav: Nav,
-    namespace: String,
-    vm: VmView,
-    error: Option<String>,
-    activity: Vec<ActivityRow>,
-}
-
-pub(crate) struct ActivityRow {
-    pub time: String,
-    pub action: String,
-    pub outcome: String,
-    pub from: String,
-    pub details: String,
-}
-
-impl From<&kletka_types::AuditEvent> for ActivityRow {
-    fn from(event: &kletka_types::AuditEvent) -> Self {
-        Self {
-            time: kletka_types::time::display(event.created_at),
-            action: event.action.clone(),
-            outcome: event.outcome.clone(),
-            from: event.origin().to_string(),
-            details: event.detail_summary(),
-        }
-    }
-}
-
-#[derive(Template)]
-#[template(path = "terminal.html")]
-struct TerminalPage {
-    nav: Nav,
-    vm: VmView,
-}
-
 pub(crate) struct NsOption {
     pub id: String,
     pub name: String,
@@ -219,13 +89,15 @@ pub(crate) struct NsOption {
 }
 
 pub(crate) struct Nav {
+    pub active: &'static str,
     pub email: String,
     pub namespace: String,
     pub options: Vec<NsOption>,
     pub platform_admin: bool,
 }
 
-pub(crate) async fn nav_for(state: &AppState, user: &UserContext) -> Nav {
+/// `active` is the sidebar entry to highlight.
+pub(crate) async fn nav_for(state: &AppState, user: &UserContext, active: &'static str) -> Nav {
     let current = user.ns.id.to_string();
     let mut options: Vec<NsOption> = crate::namespaces::list_for_user(&state.db, &user.user_id)
         .await
@@ -247,6 +119,7 @@ pub(crate) async fn nav_for(state: &AppState, user: &UserContext) -> Nav {
         });
     }
     Nav {
+        active,
         email: user.email.clone(),
         namespace: user.ns.name.clone(),
         options,
@@ -273,24 +146,31 @@ pub(crate) async fn web_user(state: &AppState, headers: &HeaderMap) -> Option<Us
     identity.in_namespace(&state.db, None).await.ok()
 }
 
-pub(crate) fn namespace_cookie(id: &str) -> String {
-    format!("{NAMESPACE_COOKIE}={id}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000")
+pub(crate) fn namespace_cookie(state: &AppState, headers: &HeaderMap, id: &str) -> String {
+    let year = 365 * 24 * 60 * 60;
+    session_cookie(
+        headers,
+        &state.auth.oauth.public_url,
+        NAMESPACE_COOKIE,
+        id,
+        year,
+    )
 }
 
 pub(crate) fn is_hx(headers: &HeaderMap) -> bool {
     headers.contains_key("hx-request")
 }
 
-pub(crate) fn hx_redirect(to: &str) -> Response {
-    ([("HX-Redirect", to)], StatusCode::OK).into_response()
-}
-
 pub(crate) fn redirect_or_hx(headers: &HeaderMap, to: &str) -> Response {
     if is_hx(headers) {
-        hx_redirect(to)
+        ([("HX-Redirect", to)], StatusCode::OK).into_response()
     } else {
         Redirect::to(to).into_response()
     }
+}
+
+pub(crate) fn login(headers: &HeaderMap) -> Response {
+    redirect_or_hx(headers, "/login")
 }
 
 pub(crate) fn render<T: Template>(t: T) -> Response {
@@ -304,92 +184,35 @@ pub(crate) fn render<T: Template>(t: T) -> Response {
     }
 }
 
-async fn list_own(state: &AppState, user: &UserContext) -> Vec<VmView> {
-    list_owned(&state.db, &user.ns.id)
-        .await
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|r| vm_wire(r).ok())
-        .map(|vm| VmView::from(&vm))
-        .collect()
-}
-
-async fn vms_page_error(
-    state: &AppState,
-    user: &crate::auth::UserContext,
-    message: String,
-) -> Response {
-    let vms = list_own(state, user).await;
-    let (running_count, pending_count, failed_count, stopped_count) = status_counts(&vms);
-    let default_image = state.provisioner.config.default_image.clone();
-    let images = list_images(state).await;
-    let default_in_images = images.iter().any(|image| image.name == default_image);
-    render(VmsPage {
-        nav: nav_for(state, user).await,
-        vms,
-        error: Some(message),
-        usage: usage_line(state, user).await,
-        running_count,
-        pending_count,
-        failed_count,
-        stopped_count,
-        default_image,
-        images,
-        default_in_images,
-    })
-}
-
-async fn usage_line(state: &AppState, user: &crate::auth::UserContext) -> Option<String> {
-    let quotas = crate::quota::quotas(&state.db, &user.ns.id).await.ok()?;
-    let usage = crate::quota::usage(&state.db, &user.ns.id).await.ok()?;
-    Some(format!(
-        "{}/{} VMs · {}/{} vCPU · {}/{} MiB · {}/{} MiB disk",
-        usage.vms,
-        quotas.max_vms,
-        usage.vcpu,
-        quotas.max_vcpu,
-        usage.mem_mib,
-        quotas.max_mem_mib,
-        usage.disk_mib,
-        quotas.max_disk_mib
-    ))
-}
-
-async fn vm_view_or(
-    state: &AppState,
-    user: &crate::auth::UserContext,
-    id: &str,
-) -> Result<VmView, Box<Response>> {
-    match find_vm(&state.db, user, id).await {
-        Ok(row) => match vm_wire(&row) {
-            Ok(vm) => Ok(VmView::from(&vm)),
-            Err(e) => Err(Box::new(
-                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-            )),
-        },
-        Err(_) => Err(Box::new(Redirect::to("/vms").into_response())),
-    }
-}
-
 pub async fn index() -> Response {
     Redirect::to("/vms").into_response()
 }
 
-pub async fn login_page(State(state): State<AppState>) -> Response {
+fn login_error(state: &AppState, email: String, error: Option<String>) -> Response {
     render(LoginPage {
-        error: None,
+        error,
+        email,
         password: state.auth.password,
-        providers: provider_buttons(&state),
+        providers: provider_buttons(state),
     })
 }
 
-pub async fn register_page(State(state): State<AppState>) -> Response {
+fn register_error(state: &AppState, email: String, error: Option<String>) -> Response {
     render(RegisterPage {
-        error: None,
+        error,
+        email,
         password: state.auth.password,
-        providers: provider_buttons(&state),
+        providers: provider_buttons(state),
         require_approval: state.auth.require_approval,
     })
+}
+
+pub async fn login_page(State(state): State<AppState>) -> Response {
+    login_error(&state, String::new(), None)
+}
+
+pub async fn register_page(State(state): State<AppState>) -> Response {
+    register_error(&state, String::new(), None)
 }
 
 #[derive(Debug, Deserialize)]
@@ -398,40 +221,25 @@ pub struct AuthForm {
     pub password: Option<String>,
 }
 
-async fn do_login(
-    state: &AppState,
-    email: &str,
-    password: &str,
-    meta: &crate::audit::RequestMeta,
-) -> Result<String, (StatusCode, String)> {
-    credentials::login(&state.db, email, Some(password), meta, Some("web"))
-        .await
-        .map(|session| session.token)
-        .map_err(auth_page_error)
-}
-
-fn auth_page_error(err: AuthError) -> (StatusCode, String) {
-    (err.status(), err.to_string())
-}
-
-fn login_success(headers: &HeaderMap, token: &str) -> Response {
-    let cookie = set_token_cookie(token);
-    if is_hx(headers) {
-        (
-            [
-                ("Set-Cookie".to_string(), cookie),
-                ("HX-Redirect".to_string(), "/vms".to_string()),
-            ],
-            StatusCode::OK,
-        )
-            .into_response()
-    } else {
-        (
-            [(axum::http::header::SET_COOKIE, cookie)],
-            Redirect::to("/vms"),
-        )
-            .into_response()
+fn auth_message(err: &AuthError) -> String {
+    match err {
+        AuthError::InvalidEmail => "Enter a full email address, like you@example.com.".into(),
+        AuthError::WeakPassword => "Use a password of at least 8 characters.".into(),
+        AuthError::EmailTaken => "This email is already registered. Log in instead.".into(),
+        AuthError::UnknownEmail => "No account uses this email. Register first.".into(),
+        AuthError::WrongPassword => "Wrong password.".into(),
+        other => sentence(&other.to_string()),
     }
+}
+
+fn login_success(state: &AppState, headers: &HeaderMap, token: &str) -> Response {
+    let mut response = redirect_or_hx(headers, "/vms");
+    if let Ok(cookie) = set_token_cookie(headers, &state.auth.oauth.public_url, token).parse() {
+        response
+            .headers_mut()
+            .insert(axum::http::header::SET_COOKIE, cookie);
+    }
+    response
 }
 
 pub async fn login_submit(
@@ -440,22 +248,15 @@ pub async fn login_submit(
     headers: HeaderMap,
     axum::Form(form): axum::Form<AuthForm>,
 ) -> Response {
-    if !state.auth.password {
-        return render(LoginPage {
-            error: Some("email/password sign-in is disabled; use one of the buttons below".into()),
-            password: false,
-            providers: provider_buttons(&state),
-        });
-    }
     let email = form.email.unwrap_or_default();
+    if !state.auth.password {
+        let error = "Password sign-in is off. Use one of the buttons below.".to_string();
+        return login_error(&state, email, Some(error));
+    }
     let password = form.password.unwrap_or_default();
-    match do_login(&state, &email, &password, &meta).await {
-        Ok(token) => login_success(&headers, &token),
-        Err((_, msg)) => render(LoginPage {
-            error: Some(msg),
-            password: true,
-            providers: provider_buttons(&state),
-        }),
+    match credentials::login(&state.db, &email, Some(&password), &meta, Some("web")).await {
+        Ok(session) => login_success(&state, &headers, &session.token),
+        Err(err) => login_error(&state, email, Some(auth_message(&err))),
     }
 }
 
@@ -465,18 +266,14 @@ pub async fn register_submit(
     headers: HeaderMap,
     axum::Form(form): axum::Form<AuthForm>,
 ) -> Response {
-    if !state.auth.password {
-        return render(RegisterPage {
-            error: Some("email/password sign-up is disabled; use one of the buttons below".into()),
-            password: false,
-            providers: provider_buttons(&state),
-            require_approval: state.auth.require_approval,
-        });
-    }
     let email = form.email.unwrap_or_default();
+    if !state.auth.password {
+        let error = "Password sign-up is off. Use one of the buttons below.".to_string();
+        return register_error(&state, email, Some(error));
+    }
     let password = form.password.unwrap_or_default();
     let needs_approval = crate::routes::auth::needs_approval(&state, &email);
-    let session = match credentials::signup(
+    match credentials::signup(
         &state.db,
         &email,
         Some(&password),
@@ -486,17 +283,9 @@ pub async fn register_submit(
     )
     .await
     {
-        Ok(session) => session,
-        Err(err) => {
-            return render(RegisterPage {
-                error: Some(err.to_string()),
-                password: true,
-                providers: provider_buttons(&state),
-                require_approval: state.auth.require_approval,
-            });
-        }
-    };
-    login_success(&headers, &session.token)
+        Ok(session) => login_success(&state, &headers, &session.token),
+        Err(err) => register_error(&state, email, Some(auth_message(&err))),
+    }
 }
 
 pub async fn logout() -> Response {
@@ -511,224 +300,6 @@ pub async fn logout() -> Response {
         Redirect::to("/login"),
     )
         .into_response()
-}
-
-pub async fn vms_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let Some(user) = web_user(&state, &headers).await else {
-        return Redirect::to("/login").into_response();
-    };
-    let usage = usage_line(&state, &user).await;
-    let vms = list_own(&state, &user).await;
-    let (running_count, pending_count, failed_count, stopped_count) = status_counts(&vms);
-    let default_image = state.provisioner.config.default_image.clone();
-    let images = list_images(&state).await;
-    let default_in_images = images.iter().any(|image| image.name == default_image);
-    render(VmsPage {
-        nav: nav_for(&state, &user).await,
-        vms,
-        error: None,
-        usage,
-        running_count,
-        pending_count,
-        failed_count,
-        stopped_count,
-        default_image,
-        images,
-        default_in_images,
-    })
-}
-
-pub async fn vms_table(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let Some(user) = web_user(&state, &headers).await else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-    let vms = list_own(&state, &user).await;
-    render(VmsTable { vms })
-}
-
-#[derive(Debug, Deserialize)]
-pub struct CreateForm {
-    pub name: Option<String>,
-    pub image: Option<String>,
-    pub vcpu: Option<String>,
-    pub memory_mib: Option<String>,
-    pub disk_mib: Option<String>,
-    pub wireguard_config: Option<String>,
-}
-
-pub async fn vms_create(
-    State(state): State<AppState>,
-    meta: crate::audit::RequestMeta,
-    headers: HeaderMap,
-    axum::Form(form): axum::Form<CreateForm>,
-) -> Response {
-    let Some(user) = web_user(&state, &headers).await else {
-        return Redirect::to("/login").into_response();
-    };
-    let number = |field: Option<String>| field.and_then(|raw| raw.trim().parse().ok());
-    let req = CreateVmRequest {
-        name: form.name,
-        image: form.image,
-        vcpu: number(form.vcpu),
-        memory_mib: number(form.memory_mib),
-        disk_mib: number(form.disk_mib),
-        nat: Some(true),
-        wireguard_config: form
-            .wireguard_config
-            .filter(|config| !config.trim().is_empty()),
-        idle_timeout_secs: None,
-        ssh_keys: vec![],
-    };
-    match crate::routes::vms::create_vm_and_job(&state, &user, &req, None, &meta).await {
-        Ok(_) => redirect_or_hx(&headers, "/vms"),
-        Err(e) => vms_page_error(&state, &user, e.message).await,
-    }
-}
-
-pub async fn vm_detail(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    let Some(user) = web_user(&state, &headers).await else {
-        return Redirect::to("/login").into_response();
-    };
-    let vm = match vm_view_or(&state, &user, &id).await {
-        Ok(vm) => vm,
-        Err(resp) => return *resp,
-    };
-    let namespace = match crate::routes::vms::fetch_vm(&state.db, &vm.id).await {
-        Ok(Some(row)) => crate::namespaces::find(&state.db, &row.namespace_id)
-            .await
-            .ok()
-            .flatten(),
-        _ => None,
-    };
-    let activity = match &namespace {
-        Some(ns) => match ns.uuid() {
-            Ok(ns_id) => crate::audit::list(
-                &state.db,
-                crate::audit::Scope::Namespace(ns_id),
-                Some(&vm.id),
-                None,
-                20,
-            )
-            .await
-            .map(|page| page.events.iter().map(ActivityRow::from).collect())
-            .unwrap_or_default(),
-            Err(_) => Vec::new(),
-        },
-        None => Vec::new(),
-    };
-    render(VmDetailPage {
-        nav: nav_for(&state, &user).await,
-        namespace: namespace.map(|ns| ns.name).unwrap_or_default(),
-        vm,
-        error: None,
-        activity,
-    })
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Lifecycle {
-    Start,
-    Stop,
-    Destroy,
-}
-
-async fn web_lifecycle(
-    state: &AppState,
-    meta: &crate::audit::RequestMeta,
-    headers: &HeaderMap,
-    id: &str,
-    op: Lifecycle,
-) -> Response {
-    let Some(user) = web_user(state, headers).await else {
-        return Redirect::to("/login").into_response();
-    };
-    let res = match op {
-        Lifecycle::Start => crate::routes::vms::start_vm(state, &user, id, meta)
-            .await
-            .map(drop),
-        Lifecycle::Stop => crate::routes::vms::stop_vm(state, &user, id, meta)
-            .await
-            .map(drop),
-        Lifecycle::Destroy => crate::routes::vms::destroy_internal(state, &user, id, meta)
-            .await
-            .map(drop),
-    };
-    match res {
-        Ok(_) => redirect_or_hx(headers, "/vms"),
-        Err(e) => vms_page_error(state, &user, e.message).await,
-    }
-}
-
-pub async fn vm_start(
-    State(state): State<AppState>,
-    meta: crate::audit::RequestMeta,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    web_lifecycle(&state, &meta, &headers, &id, Lifecycle::Start).await
-}
-
-pub async fn vm_stop(
-    State(state): State<AppState>,
-    meta: crate::audit::RequestMeta,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    web_lifecycle(&state, &meta, &headers, &id, Lifecycle::Stop).await
-}
-
-pub async fn vm_delete(
-    State(state): State<AppState>,
-    meta: crate::audit::RequestMeta,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    web_lifecycle(&state, &meta, &headers, &id, Lifecycle::Destroy).await
-}
-
-pub async fn vm_clone(
-    State(state): State<AppState>,
-    meta: crate::audit::RequestMeta,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    let Some(user) = web_user(&state, &headers).await else {
-        return Redirect::to("/login").into_response();
-    };
-    match crate::routes::clone::clone_internal(
-        &state,
-        &user,
-        &id,
-        &kletka_types::CloneVmRequest::default(),
-        &meta,
-    )
-    .await
-    {
-        Ok(_) => redirect_or_hx(&headers, "/vms"),
-        Err(e) => vms_page_error(&state, &user, e.message).await,
-    }
-}
-
-pub async fn vm_terminal(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    let Some(user) = web_user(&state, &headers).await else {
-        return Redirect::to("/login").into_response();
-    };
-    let vm = match vm_view_or(&state, &user, &id).await {
-        Ok(vm) => vm,
-        Err(resp) => return *resp,
-    };
-    render(TerminalPage {
-        nav: nav_for(&state, &user).await,
-        vm,
-    })
 }
 
 #[cfg(test)]
@@ -830,7 +401,7 @@ mod tests {
         let (status, _, text) = body_text(res.into_response()).await;
         assert_eq!(status, StatusCode::OK);
         assert!(text.contains("Recent activity"));
-        assert!(text.contains("session.exec"));
+        assert!(text.contains("session.exec") && text.contains("Command run"));
         assert!(text.contains("198.51.100.4"));
         assert!(
             !text.contains("<script>alert(1)"),
@@ -914,10 +485,10 @@ mod tests {
             .await
             .unwrap();
         let (status, _, text) = body_text(res.into_response()).await;
-        assert!(status.is_redirection() || status.is_success(), "{status}");
+        assert!(status.is_server_error(), "{status}");
         assert!(
-            text.contains("error") || text.contains("failed"),
-            "expected the panel to surface the create failure"
+            text.contains("listed as failed"),
+            "expected the panel to surface the create failure: {text}"
         );
 
         let failed: (String,) = crate::db::query_as("SELECT status FROM vms WHERE name = 'web1'")
@@ -971,6 +542,12 @@ mod tests {
             ("/assets/htmx.min.js", "htmx"),
             ("/assets/tailwind.js", "tailwind"),
             ("/assets/xterm.min.css", "xterm"),
+            ("/assets/panel.css", ".modal"),
+            ("/assets/panel.js", "data-ajax"),
+            ("/assets/vm.js", "file/push"),
+            ("/assets/terminal.js", "Terminal"),
+            ("/assets/secrets.js", "/reveal"),
+            ("/assets/picker.js", "detach_others"),
         ] {
             let res = app
                 .clone()
@@ -1026,6 +603,8 @@ mod tests {
             .unwrap();
         let (status, _, text) = body_text(res.into_response()).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(text.contains("wrong password"));
+        assert!(text.contains("Wrong password"));
+        assert!(text.contains("e@example.com"), "the email is kept");
+        assert!(!text.contains("wrong-password-xyz"));
     }
 }

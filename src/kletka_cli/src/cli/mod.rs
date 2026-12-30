@@ -6,6 +6,9 @@ use clap::{Parser, Subcommand};
 use clap_complete::Shell;
 
 mod commands;
+mod secrets;
+
+pub use secrets::SecretCommand;
 
 pub const VERSION: &str = match option_env!("KLETKA_VERSION") {
     Some(version) => version,
@@ -69,6 +72,10 @@ pub enum Command {
 
         #[arg(long = "ssh-key", value_name = "PATH")]
         ssh_keys: Vec<PathBuf>,
+
+        /// Attach one of your secrets; repeat for more, later ones win
+        #[arg(long = "secret", value_name = "NAME")]
+        secrets: Vec<String>,
 
         #[arg(long, value_name = "DURATION", value_parser = parse_idle_timeout)]
         idle_timeout: Option<IdleTimeout>,
@@ -216,6 +223,12 @@ pub enum Command {
         name: Option<String>,
         #[command(subcommand)]
         command: SnapshotCommand,
+    },
+
+    /// Manage variables, files and packages that VMs get when they start
+    Secret {
+        #[command(subcommand)]
+        command: SecretCommand,
     },
 
     Login {

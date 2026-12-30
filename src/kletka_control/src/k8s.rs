@@ -13,8 +13,9 @@ use k8s_openapi::api::core::v1::{
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+use kletka_types::secrets::SecretContents;
 use kletka_types::{MAX_SNAPSHOTS_PER_VM, VmSpec, VmStatus};
-use kube::api::{DeleteParams, ListParams, Patch, PatchParams, PostParams};
+use kube::api::{DeleteParams, ListParams, Patch, PatchParams, PostParams, Preconditions};
 use kube::core::dynamic::DynamicObject;
 use kube::discovery::ApiResource;
 use kube::runtime::{WatchStreamExt, watcher};
@@ -28,6 +29,11 @@ pub const COMPONENT_LABEL: &str = "kletka.dev/component";
 pub const VM_ID_LABEL: &str = "kletka.dev/vm-id";
 pub const USER_ID_LABEL: &str = "kletka.dev/user-id";
 const COMPONENT_VM: &str = "vm";
+const COMPONENT_ACCOUNT_SECRET: &str = "account-secret";
+const ACCOUNT_SECRET_KEY: &str = "contents.json";
+const ACCOUNT_SECRET_REVISION_KEY: &str = "revision";
+pub const FIRST_REVISION: i64 = 1;
+const VM_SECRETS_KEY: &str = "secrets.json";
 
 const KVM_RESOURCE: &str = "kletka.dev/kvm";
 pub use kletka_types::GUEST_REF_ANNOTATION;
@@ -40,6 +46,11 @@ const OBSERVER_RESTART_PAUSE_SECS: u64 = 5;
 pub const WATCH_STALL_SECS: u64 = 600;
 pub const MAINTENANCE_POD_DEADLINE_SECS: i64 = 30 * 60;
 const CLAIM_DELETE_GRACE_SECS: i64 = 10 * 60;
+const DISK_WAIT: Duration = Duration::from_secs(60);
+const START_ATTEMPTS: usize = 3;
+const DISK_BUSY: &str =
+    "a snapshot or clone operation is still using this VM's disk; try again when it is done";
+const SECRET_EDIT_ATTEMPTS: usize = 5;
 
 fn agent_url(addr: &str, path: &str) -> String {
     format!("http://{addr}:{AGENT_PORT}{path}")
@@ -228,6 +239,57 @@ pub fn secret_name(vm_id: &Uuid) -> String {
     format!("{}-token", pod_name(vm_id))
 }
 
+pub fn account_secret_name(secret_id: &Uuid) -> String {
+    format!("account-secret-{secret_id}")
+}
+
+fn contents_json(contents: &SecretContents) -> String {
+    serde_json::to_string(contents).expect("secret contents serialize")
+}
+
+fn build_account_secret(
+    secret_id: &Uuid,
+    owner_id: &Uuid,
+    namespace: &str,
+    contents: &SecretContents,
+) -> Secret {
+    Secret {
+        metadata: ObjectMeta {
+            name: Some(account_secret_name(secret_id)),
+            namespace: Some(namespace.to_string()),
+            labels: Some(BTreeMap::from([
+                (
+                    COMPONENT_LABEL.to_string(),
+                    COMPONENT_ACCOUNT_SECRET.to_string(),
+                ),
+                (USER_ID_LABEL.to_string(), owner_id.to_string()),
+            ])),
+            ..Default::default()
+        },
+        string_data: Some(BTreeMap::from([
+            (ACCOUNT_SECRET_KEY.to_string(), contents_json(contents)),
+            (
+                ACCOUNT_SECRET_REVISION_KEY.to_string(),
+                FIRST_REVISION.to_string(),
+            ),
+        ])),
+        ..Default::default()
+    }
+}
+
+/// The uids of the pods that copy a disk.
+pub struct ClonePods {
+    pub src: String,
+    pub dest: String,
+}
+
+/// The contents of an account secret, together with the version they were read at.
+pub struct StoredSecret {
+    pub contents: SecretContents,
+    revision: i64,
+    object: Secret,
+}
+
 pub fn pinned_ref(claim: &PersistentVolumeClaim) -> Option<String> {
     claim
         .metadata
@@ -341,6 +403,7 @@ pub fn build_secret(
     token: &str,
     wireguard_config: Option<&str>,
     ssh_keys: Option<&str>,
+    secrets: Option<&SecretContents>,
 ) -> Secret {
     let mut string_data = BTreeMap::from([("token".to_string(), token.to_string())]);
     string_data.insert(
@@ -350,6 +413,10 @@ pub fn build_secret(
     string_data.insert(
         "authorized_keys".to_string(),
         ssh_keys.unwrap_or("").to_string(),
+    );
+    string_data.insert(
+        VM_SECRETS_KEY.to_string(),
+        secrets.map(contents_json).unwrap_or_default(),
     );
     Secret {
         metadata: ObjectMeta {
@@ -373,6 +440,8 @@ pub struct PodImages {
 pub struct PodSecrets<'a> {
     pub wireguard_config: Option<&'a str>,
     pub ssh_keys: Option<&'a str>,
+    /// `None` leaves whatever an existing VM already has.
+    pub secrets: Option<&'a SecretContents>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -500,6 +569,11 @@ pub fn build_pod(
                                 path: "authorized_keys".to_string(),
                                 ..Default::default()
                             },
+                            KeyToPath {
+                                key: VM_SECRETS_KEY.to_string(),
+                                path: VM_SECRETS_KEY.to_string(),
+                                ..Default::default()
+                            },
                         ]),
                         optional: Some(true),
                         ..Default::default()
@@ -528,6 +602,10 @@ pub fn build_pod(
                     plain_env(
                         "KLETKA_AUTHORIZED_KEYS",
                         "/run/kletka-secrets/authorized_keys",
+                    ),
+                    plain_env(
+                        "KLETKA_VM_SECRETS",
+                        format!("/run/kletka-secrets/{VM_SECRETS_KEY}"),
                     ),
                     plain_env("KLETKA_DATA_DIR", "/var/lib/kletka"),
                     plain_env("KLETKA_GUEST_IMAGE_DIR", "/guest"),
@@ -669,15 +747,11 @@ pub fn sweep_candidate(status: &str, created_at: i64, now: i64) -> bool {
 
 pub fn unschedulable_since(pod: &Pod) -> Option<i64> {
     let status = pod.status.as_ref()?;
-    let condition = status
-        .conditions
-        .as_deref()?
-        .iter()
-        .find(|c| {
-            c.type_ == "PodScheduled"
-                && c.status == "False"
-                && c.reason.as_deref() == Some("Unschedulable")
-        })?;
+    let condition = status.conditions.as_deref()?.iter().find(|c| {
+        c.type_ == "PodScheduled"
+            && c.status == "False"
+            && c.reason.as_deref() == Some("Unschedulable")
+    })?;
     Some(
         condition
             .last_transition_time
@@ -689,6 +763,21 @@ pub fn unschedulable_since(pod: &Pod) -> Option<i64> {
 
 fn vm_id_of(pod: &Pod) -> Option<Uuid> {
     pod.labels().get(VM_ID_LABEL).and_then(|v| v.parse().ok())
+}
+
+/// Snapshot and clone operations on a stopped VM run in a pod that has the VM's name but boots no
+/// guest. Only those have a deadline.
+fn is_maintenance_pod(pod: &Pod) -> bool {
+    pod.spec
+        .as_ref()
+        .is_some_and(|spec| spec.active_deadline_seconds.is_some())
+}
+
+fn pod_finished(pod: &Pod) -> bool {
+    pod.status
+        .as_ref()
+        .and_then(|status| status.phase.as_deref())
+        .is_some_and(|phase| matches!(phase, "Succeeded" | "Failed"))
 }
 
 pub struct K8sProvisioner {
@@ -922,15 +1011,11 @@ impl K8sProvisioner {
         owner_id: &Uuid,
         spec: &VmSpec,
         images: &PodImages,
-        wireguard_config: Option<&str>,
-        ssh_keys: Option<&str>,
+        secrets: PodSecrets<'_>,
     ) -> ApiResult<()> {
-        let secrets = PodSecrets {
-            wireguard_config,
-            ssh_keys,
-        };
         self.create_pod_resources(vm_id, owner_id, spec, images, PodIntent::Create, secrets)
             .await
+            .map(drop)
     }
 
     async fn create_pod_resources(
@@ -941,7 +1026,7 @@ impl K8sProvisioner {
         images: &PodImages,
         intent: PodIntent,
         secrets: PodSecrets<'_>,
-    ) -> ApiResult<()> {
+    ) -> ApiResult<Option<String>> {
         kube_result(
             self.pvcs()
                 .create(
@@ -957,11 +1042,12 @@ impl K8sProvisioner {
             &new_session_token(),
             secrets.wireguard_config,
             secrets.ssh_keys,
+            secrets.secrets,
         );
         let created = self.secrets().create(&PostParams::default(), &secret).await;
         match &created {
             Err(kube::Error::Api(status)) if status.code == 409 => {
-                self.ensure_secret_authorized_keys(vm_id).await?;
+                self.refresh_vm_secret(vm_id, secrets.secrets).await?;
             }
             _ => {
                 kube_result(created, "creating session token secret")?;
@@ -976,36 +1062,172 @@ impl K8sProvisioner {
             &images.guest,
             intent,
         );
-        kube_result(
+        let created = kube_result(
             self.pods().create(&PostParams::default(), &pod).await,
             "creating vm pod",
         )?;
+        let Some(created) = created else {
+            return Ok(None);
+        };
         tracing::info!(vm = %vm_id, image = %spec.image, "vm pod created");
-        Ok(())
+        created
+            .uid()
+            .map(Some)
+            .ok_or_else(|| ApiError::internal("the created vm pod has no uid"))
     }
 
-    async fn ensure_secret_authorized_keys(&self, vm_id: &Uuid) -> ApiResult<()> {
+    /// Edits the VM's Secret in place, so that keys it does not touch survive.
+    async fn edit_vm_secret(
+        &self,
+        vm_id: &Uuid,
+        what: &str,
+        edit: impl Fn(&mut BTreeMap<String, ByteString>),
+    ) -> ApiResult<bool> {
         let name = secret_name(vm_id);
-        let mut secret = match self.secrets().get(&name).await {
-            Ok(secret) => secret,
-            Err(err) if is_not_found(&err) => return Ok(()),
-            Err(err) => return Err(ApiError::internal(format!("reading vm secret: {err}"))),
-        };
-        let mut data = secret.data.take().unwrap_or_default();
-        if data.contains_key("authorized_keys") {
+        for _ in 0..SECRET_EDIT_ATTEMPTS {
+            let mut secret = match self.secrets().get(&name).await {
+                Ok(secret) => secret,
+                Err(err) if is_not_found(&err) => return Ok(false),
+                Err(err) => return Err(ApiError::internal(format!("reading vm secret: {err}"))),
+            };
+            let before = secret.data.take().unwrap_or_default();
+            let mut data = before.clone();
+            edit(&mut data);
+            if data == before {
+                return Ok(true);
+            }
             secret.data = Some(data);
-            return Ok(());
+            secret.string_data = None;
+            let replaced = self
+                .secrets()
+                .replace(&name, &PostParams::default(), &secret)
+                .await;
+            if kube_result(replaced, what)?.is_some() {
+                return Ok(true);
+            }
         }
-        data.insert("authorized_keys".to_string(), ByteString(Vec::new()));
-        secret.data = Some(data);
-        secret.string_data = None;
+        Err(ApiError::conflict(format!(
+            "{what}: the VM's secret keeps changing; try again"
+        )))
+    }
+
+    async fn refresh_vm_secret(
+        &self,
+        vm_id: &Uuid,
+        secrets: Option<&SecretContents>,
+    ) -> ApiResult<()> {
+        let rendered = secrets.map(contents_json);
+        self.edit_vm_secret(vm_id, "refreshing vm secret", |data| {
+            data.entry("authorized_keys".to_string())
+                .or_insert_with(|| ByteString(Vec::new()));
+            if let Some(rendered) = &rendered {
+                data.insert(
+                    VM_SECRETS_KEY.to_string(),
+                    ByteString(rendered.as_bytes().to_vec()),
+                );
+            }
+        })
+        .await
+        .map(drop)
+    }
+
+    pub async fn set_vm_secrets(&self, vm_id: &Uuid, secrets: &SecretContents) -> ApiResult<()> {
+        self.refresh_vm_secret(vm_id, Some(secrets)).await
+    }
+
+    pub async fn create_account_secret(
+        &self,
+        secret_id: &Uuid,
+        owner_id: &Uuid,
+        contents: &SecretContents,
+    ) -> ApiResult<()> {
+        let secret = build_account_secret(secret_id, owner_id, &self.config.namespace, contents);
+        kube_result(
+            self.secrets().create(&PostParams::default(), &secret).await,
+            "storing the secret",
+        )?
+        .map(drop)
+        .ok_or_else(|| ApiError::internal("storing the secret: it exists already"))
+    }
+
+    pub async fn account_secret(&self, secret_id: &Uuid) -> ApiResult<Option<StoredSecret>> {
+        let object = match self.secrets().get(&account_secret_name(secret_id)).await {
+            Ok(object) => object,
+            Err(err) if is_not_found(&err) => return Ok(None),
+            Err(err) => return Err(ApiError::internal(format!("reading the secret: {err}"))),
+        };
+        let contents = object
+            .data
+            .as_ref()
+            .and_then(|data| data.get(ACCOUNT_SECRET_KEY))
+            .and_then(|raw| serde_json::from_slice(&raw.0).ok())
+            .ok_or_else(|| ApiError::internal("the stored secret is not readable"))?;
+        let revision = secret_string(&object, ACCOUNT_SECRET_REVISION_KEY)
+            .and_then(|raw| raw.parse().ok())
+            .ok_or_else(|| ApiError::internal("the stored secret has no revision"))?;
+        Ok(Some(StoredSecret {
+            contents,
+            revision,
+            object,
+        }))
+    }
+
+    /// Returns the new revision. Fails with a conflict when the secret changed since `stored` was
+    /// read.
+    pub async fn replace_account_secret(
+        &self,
+        secret_id: &Uuid,
+        stored: StoredSecret,
+        contents: &SecretContents,
+    ) -> ApiResult<i64> {
+        let revision = stored.revision + 1;
+        let mut object = stored.object;
+        object.string_data = None;
+        object.data = Some(BTreeMap::from([
+            (
+                ACCOUNT_SECRET_KEY.to_string(),
+                ByteString(contents_json(contents).into_bytes()),
+            ),
+            (
+                ACCOUNT_SECRET_REVISION_KEY.to_string(),
+                ByteString(revision.to_string().into_bytes()),
+            ),
+        ]));
         kube_result(
             self.secrets()
-                .replace(&name, &PostParams::default(), &secret)
+                .replace(
+                    &account_secret_name(secret_id),
+                    &PostParams::default(),
+                    &object,
+                )
                 .await,
-            "adding authorized_keys to vm secret",
-        )?;
-        Ok(())
+            "storing the secret",
+        )?
+        .map(|_| revision)
+        .ok_or_else(|| {
+            ApiError::conflict("the secret was changed by another request at the same time; retry")
+        })
+    }
+
+    pub async fn delete_account_secret(&self, secret_id: &Uuid) -> ApiResult<()> {
+        let deleted = self
+            .secrets()
+            .delete(&account_secret_name(secret_id), &DeleteParams::default())
+            .await;
+        match deleted {
+            Err(err) if !is_not_found(&err) => Err(ApiError::new(
+                axum::http::StatusCode::BAD_GATEWAY,
+                format!("deleting the stored secret failed ({err}); it was kept, so retry"),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether the VM boots the guest image that a new VM would get.
+    pub async fn guest_image_is_current(&self, vm_id: &Uuid, image: &str) -> Option<bool> {
+        let claim = self.pvcs().get(&data_claim_name(vm_id)).await.ok()?;
+        let current = self.guest_image(image).await.ok()?;
+        Some(pinned_ref(&claim)? == current)
     }
 
     pub async fn validate_rebase(&self, vm_id: &Uuid, image: &str) -> ApiResult<()> {
@@ -1027,11 +1249,18 @@ impl K8sProvisioner {
         Ok(())
     }
 
-    pub async fn rebase(&self, vm_id: &Uuid, owner_id: &Uuid, spec: &VmSpec) -> ApiResult<()> {
+    pub async fn rebase(
+        &self,
+        vm_id: &Uuid,
+        owner_id: &Uuid,
+        spec: &VmSpec,
+        secrets: Option<&SecretContents>,
+    ) -> ApiResult<()> {
         let images = self.pod_images(&spec.image).await?;
         self.pin_guest_image(vm_id, &images.guest).await?;
-        self.recreate_pod(vm_id, owner_id, spec, &images, PodIntent::Rebase)
+        self.recreate_pod(vm_id, owner_id, spec, &images, PodIntent::Rebase, secrets)
             .await
+            .map(drop)
     }
 
     async fn recreate_pod(
@@ -1041,15 +1270,98 @@ impl K8sProvisioner {
         spec: &VmSpec,
         images: &PodImages,
         intent: PodIntent,
-    ) -> ApiResult<()> {
-        let pod = pod_name(vm_id);
-        kube_result(
-            self.pods().delete(&pod, &DeleteParams::default()).await,
-            "deleting the old vm pod",
-        )?;
-        self.wait_pod_deleted(&pod).await?;
-        self.create_pod_resources(vm_id, owner_id, spec, images, intent, PodSecrets::default())
+        secrets: Option<&SecretContents>,
+    ) -> ApiResult<String> {
+        let secrets = PodSecrets {
+            secrets,
+            ..Default::default()
+        };
+        for _ in 0..START_ATTEMPTS {
+            if let Some(uid) = self.wait_disk_free(vm_id).await?.and_then(|pod| pod.uid()) {
+                self.delete_pod_uid(vm_id, &uid).await?;
+                self.wait_pod_deleted(vm_id, &uid).await?;
+            }
+            let created = self
+                .create_pod_resources(vm_id, owner_id, spec, images, intent, secrets)
+                .await?;
+            if let Some(uid) = created {
+                return Ok(uid);
+            }
+        }
+        Err(ApiError::conflict(DISK_BUSY))
+    }
+
+    async fn find_pod(&self, vm_id: &Uuid) -> ApiResult<Option<Pod>> {
+        self.pods()
+            .get_opt(&pod_name(vm_id))
             .await
+            .map_err(|err| ApiError::internal(format!("reading the vm pod: {err}")))
+    }
+
+    /// Waits for snapshot and clone operations on the VM's disk, since interrupting one can leave
+    /// the disk half written. Returns the pod that the VM has otherwise, if any.
+    pub async fn wait_disk_free(&self, vm_id: &Uuid) -> ApiResult<Option<Pod>> {
+        let deadline = tokio::time::Instant::now() + DISK_WAIT;
+        loop {
+            match self.find_pod(vm_id).await? {
+                Some(pod) if is_maintenance_pod(&pod) && !pod_finished(&pod) => {}
+                other => return Ok(other),
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ApiError::conflict(DISK_BUSY));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// Creates the pod for one operation on a stopped VM's disk, after any earlier one. The caller
+    /// deletes it by the returned uid, as the name may belong to the started VM by then.
+    async fn create_maintenance_pod(
+        &self,
+        db: &sqlx::AnyPool,
+        vm_id: &Uuid,
+        owner_id: &Uuid,
+        spec: &VmSpec,
+        images: &PodImages,
+        secrets: PodSecrets<'_>,
+    ) -> ApiResult<String> {
+        let deadline = tokio::time::Instant::now() + DISK_WAIT;
+        loop {
+            match self.find_pod(vm_id).await? {
+                None => {
+                    let intent = PodIntent::Maintain;
+                    let created = self
+                        .create_pod_resources(vm_id, owner_id, spec, images, intent, secrets)
+                        .await?;
+                    if let Some(uid) = created {
+                        return Ok(uid);
+                    }
+                }
+                Some(pod) if pod.metadata.deletion_timestamp.is_some() => {}
+                Some(pod) if pod_finished(&pod) => {
+                    if let Some(uid) = pod.uid() {
+                        self.delete_pod_uid(vm_id, &uid).await?;
+                    }
+                }
+                Some(pod) if is_maintenance_pod(&pod) => {}
+                // Left over from a guest that shut itself down, unless a start got here first. A
+                // start changes the row before it creates its pod.
+                Some(pod) => {
+                    if !is_switched_off(db, vm_id).await? {
+                        return Err(ApiError::conflict(
+                            "this VM was started in the meantime; stop it and try again",
+                        ));
+                    }
+                    if let Some(uid) = pod.uid() {
+                        self.delete_pod_uid(vm_id, &uid).await?;
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ApiError::conflict(DISK_BUSY));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     }
 
     async fn pinned_pod_images(&self, vm_id: &Uuid, image: &str) -> ApiResult<PodImages> {
@@ -1059,22 +1371,34 @@ impl K8sProvisioner {
         })
     }
 
-    async fn wait_pod_deleted(&self, pod: &str) -> ApiResult<()> {
+    async fn wait_pod_deleted(&self, vm_id: &Uuid, uid: &str) -> ApiResult<()> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         loop {
-            match self.pods().get(pod).await {
-                Ok(_) if tokio::time::Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-                Ok(_) => {
-                    return Err(ApiError::conflict("old vm pod did not terminate in time"));
-                }
-                Err(err) if is_not_found(&err) => return Ok(()),
-                Err(err) => {
-                    return Err(ApiError::internal(format!("waiting for old vm pod: {err}")));
-                }
+            match self.find_pod(vm_id).await? {
+                Some(pod) if pod.uid().as_deref() == Some(uid) => {}
+                _ => return Ok(()),
             }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ApiError::conflict("old vm pod did not terminate in time"));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
+    }
+
+    /// Deletes one particular pod, and leaves a later one with the same name alone.
+    pub async fn delete_pod_uid(&self, vm_id: &Uuid, uid: &str) -> ApiResult<()> {
+        let params = DeleteParams {
+            preconditions: Some(Preconditions {
+                uid: Some(uid.to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        kube_result(
+            self.pods().delete(&pod_name(vm_id), &params).await,
+            "deleting vm pod",
+        )?;
+        Ok(())
     }
 
     pub async fn delete_pod(&self, vm_id: &Uuid) -> ApiResult<()> {
@@ -1092,30 +1416,29 @@ impl K8sProvisioner {
         vm_id: &Uuid,
         wireguard_config: Option<&str>,
     ) -> ApiResult<()> {
-        let name = secret_name(vm_id);
-        let mut secret = self.secrets().get(&name).await.map_err(|err| match err {
-            err if is_not_found(&err) => ApiError::conflict("vm session secret is missing"),
-            other => ApiError::internal(format!("reading vm session secret: {other}")),
-        })?;
-        let mut data = secret.data.take().unwrap_or_default();
-        data.insert(
-            "wireguard.conf".to_string(),
-            ByteString(wireguard_config.unwrap_or_default().as_bytes().to_vec()),
-        );
-        secret.data = Some(data);
-        secret.string_data = None;
-        kube_result(
-            self.secrets()
-                .replace(&name, &PostParams::default(), &secret)
-                .await,
-            "updating vm WireGuard config",
-        )?;
+        let updated = self
+            .edit_vm_secret(vm_id, "updating vm WireGuard config", |data| {
+                data.insert(
+                    "wireguard.conf".to_string(),
+                    ByteString(wireguard_config.unwrap_or_default().as_bytes().to_vec()),
+                );
+            })
+            .await?;
+        if !updated {
+            return Err(ApiError::conflict("vm session secret is missing"));
+        }
         Ok(())
     }
 
-    pub async fn start_vm(&self, vm_id: &Uuid, owner_id: &Uuid, spec: &VmSpec) -> ApiResult<()> {
+    pub async fn start_vm(
+        &self,
+        vm_id: &Uuid,
+        owner_id: &Uuid,
+        spec: &VmSpec,
+        secrets: Option<&SecretContents>,
+    ) -> ApiResult<String> {
         let images = self.pinned_pod_images(vm_id, &spec.image).await?;
-        self.recreate_pod(vm_id, owner_id, spec, &images, PodIntent::Start)
+        self.recreate_pod(vm_id, owner_id, spec, &images, PodIntent::Start, secrets)
             .await
     }
 
@@ -1144,6 +1467,7 @@ impl K8sProvisioner {
 
     pub async fn snapshot_vm(
         &self,
+        db: &sqlx::AnyPool,
         vm_id: &Uuid,
         owner_id: &Uuid,
         spec: &VmSpec,
@@ -1154,21 +1478,15 @@ impl K8sProvisioner {
             return self.snapshot_rpc(vm_id, &body).await;
         }
         let images = self.pinned_pod_images(vm_id, &spec.image).await?;
-        self.create_pod_resources(
-            vm_id,
-            owner_id,
-            spec,
-            &images,
-            PodIntent::Maintain,
-            PodSecrets::default(),
-        )
-        .await?;
+        let pod = self
+            .create_maintenance_pod(db, vm_id, owner_id, spec, &images, PodSecrets::default())
+            .await?;
         let result = async {
             self.wait_for_agent(vm_id).await?;
             self.snapshot_rpc(vm_id, &body).await
         }
         .await;
-        if let Err(err) = self.delete_pod(vm_id).await {
+        if let Err(err) = self.delete_pod_uid(vm_id, &pod).await {
             tracing::warn!(vm = %vm_id, %err, "maintenance pod delete failed");
         }
         result
@@ -1422,12 +1740,13 @@ impl K8sProvisioner {
 
     pub async fn start_clone(
         &self,
+        db: &sqlx::AnyPool,
         dest_spec: &VmSpec,
         src_spec: &VmSpec,
         dest_vm_id: &Uuid,
         src_vm_id: &Uuid,
         owner_id: &Uuid,
-    ) -> ApiResult<()> {
+    ) -> ApiResult<ClonePods> {
         let (pinned, ssh_keys) = self.clone_source_secrets(src_vm_id).await?;
         let agent = self.agent_image(&dest_spec.image)?;
         let dest_images = PodImages {
@@ -1437,35 +1756,38 @@ impl K8sProvisioner {
         let dest_secrets = PodSecrets {
             wireguard_config: None,
             ssh_keys: ssh_keys.as_deref(),
+            secrets: None,
         };
-        self.create_pod_resources(
-            dest_vm_id,
-            owner_id,
-            dest_spec,
-            &dest_images,
-            PodIntent::Maintain,
-            dest_secrets,
-        )
-        .await?;
+        let dest = self
+            .create_maintenance_pod(
+                db,
+                dest_vm_id,
+                owner_id,
+                dest_spec,
+                &dest_images,
+                dest_secrets,
+            )
+            .await?;
         let src_images = PodImages {
             agent,
             guest: self.pinned_guest_image(src_vm_id, &src_spec.image).await?,
         };
-        self.create_pod_resources(
-            src_vm_id,
-            owner_id,
-            src_spec,
-            &src_images,
-            PodIntent::Maintain,
-            PodSecrets::default(),
-        )
-        .await?;
+        let src = self
+            .create_maintenance_pod(
+                db,
+                src_vm_id,
+                owner_id,
+                src_spec,
+                &src_images,
+                PodSecrets::default(),
+            )
+            .await?;
         tracing::info!(
             source = %src_vm_id,
             target = %dest_vm_id,
             "clone maintenance pods created"
         );
-        Ok(())
+        Ok(ClonePods { src, dest })
     }
 
     pub async fn disk_stream(&self, vm_id: &Uuid) -> ApiResult<reqwest::Response> {
@@ -1611,7 +1933,9 @@ impl K8sProvisioner {
                 Event::Apply(pod) => self.apply_pod(&db, &pod).await,
                 Event::Delete(pod) => {
                     if let Some(vm_id) = vm_id_of(&pod) {
-                        if !settle_stopped(
+                        if is_maintenance_pod(&pod) {
+                            fail_clone(&db, &vm_id).await;
+                        } else if !settle_stopped(
                             &db,
                             &vm_id,
                             "pod deleted while the vm was meant to be stopped",
@@ -1651,6 +1975,9 @@ impl K8sProvisioner {
         let Some(current) = VmStatus::parse(&status) else {
             return;
         };
+        if is_maintenance_pod(pod) && current != VmStatus::Cloning {
+            return;
+        }
         let Some(next) = converge(current, observed, &desired_state) else {
             return;
         };
@@ -1859,7 +2186,11 @@ impl K8sProvisioner {
 
     async fn sweep_unschedulable(&self, db: &sqlx::AnyPool) {
         let selector = format!("{COMPONENT_LABEL}={COMPONENT_VM}");
-        let pods = match self.pods().list(&ListParams::default().labels(&selector)).await {
+        let pods = match self
+            .pods()
+            .list(&ListParams::default().labels(&selector))
+            .await
+        {
             Ok(pods) => pods,
             Err(err) => {
                 tracing::warn!(%err, "scheduling sweep: pod list failed");
@@ -1904,6 +2235,28 @@ async fn fail_stale_clones(db: &sqlx::AnyPool) {
             continue;
         };
         mark_failed(db, &vm_id, "clone interrupted before it finished").await;
+    }
+}
+
+async fn is_switched_off(db: &sqlx::AnyPool, vm_id: &Uuid) -> ApiResult<bool> {
+    let row: Option<(String,)> = crate::db::query_as("SELECT status FROM vms WHERE id = ?")
+        .bind(vm_id.to_string())
+        .fetch_optional(db)
+        .await?;
+    Ok(row.is_some_and(|(status,)| matches!(status.as_str(), "stopped" | "failed")))
+}
+
+/// A clone settles its row before it lets go of the pod, so one that is still cloning is lost.
+async fn fail_clone(db: &sqlx::AnyPool, vm_id: &Uuid) {
+    let cloning: Result<Option<(String,)>, _> =
+        crate::db::query_as("SELECT id FROM vms WHERE id = ? AND status = 'cloning'")
+            .bind(vm_id.to_string())
+            .fetch_optional(db)
+            .await;
+    match cloning {
+        Ok(Some(_)) => mark_failed(db, vm_id, "clone interrupted before it finished").await,
+        Ok(None) => {}
+        Err(err) => tracing::warn!(vm = %vm_id, %err, "status lookup failed"),
     }
 }
 
@@ -2075,6 +2428,7 @@ mod tests {
                 "KLETKA_WIREGUARD_CONFIG",
                 "/run/kletka-secrets/wireguard.conf",
             ),
+            ("KLETKA_VM_SECRETS", "/run/kletka-secrets/secrets.json"),
         ] {
             assert!(env.contains(&expected), "missing env {expected:?}: {env:?}");
         }
@@ -2148,7 +2502,14 @@ mod tests {
     #[test]
     fn wireguard_config_is_kept_in_the_vm_secret() {
         let vm_id = Uuid::new_v4();
-        let secret = build_secret(&vm_id, "kletka-vms", "token", Some("[Interface]\n"), None);
+        let secret = build_secret(
+            &vm_id,
+            "kletka-vms",
+            "token",
+            Some("[Interface]\n"),
+            None,
+            None,
+        );
         let data = secret.string_data.unwrap();
         assert_eq!(data["token"], "token");
         assert_eq!(data["wireguard.conf"], "[Interface]\n");
@@ -2163,6 +2524,7 @@ mod tests {
             "token",
             None,
             Some("ssh-ed25519 AAAA one\nssh-ed25519 BBBB two"),
+            None,
         );
         let data = secret.string_data.unwrap();
         assert_eq!(
@@ -2170,7 +2532,7 @@ mod tests {
             "ssh-ed25519 AAAA one\nssh-ed25519 BBBB two"
         );
 
-        let bare = build_secret(&vm_id, "kletka-vms", "token", None, None);
+        let bare = build_secret(&vm_id, "kletka-vms", "token", None, None, None);
         assert_eq!(bare.string_data.unwrap()["authorized_keys"], "");
     }
 
@@ -2763,5 +3125,225 @@ mod tests {
         let (status, body) = crate::testing::call(app, destroy()).await;
         assert_eq!(status, axum::http::StatusCode::OK, "{body}");
         assert_eq!(status_of().await, None);
+    }
+
+    struct StoppedVm {
+        cluster: crate::fake_cluster::FakeCluster,
+        provisioner: K8sProvisioner,
+        db: sqlx::AnyPool,
+        id: Uuid,
+        _guard: crate::testing::TempDirGuard,
+    }
+
+    impl StoppedVm {
+        async fn new() -> Self {
+            let (state, guard) = crate::testing::test_state().await;
+            let app = crate::router(state.clone());
+            let (_, user) = crate::testing::signup(&app, "owner@example.com").await;
+            let cluster = crate::fake_cluster::FakeCluster::default();
+            let vm = Self {
+                provisioner: cluster.provisioner(),
+                cluster,
+                db: state.db.clone(),
+                id: Uuid::new_v4(),
+                _guard: guard,
+            };
+            crate::db::query(
+                "INSERT INTO vms (id, namespace_id, name, image, vcpu, memory_mib, disk_mib, nat, \
+                 status, created_at) SELECT ?, id, 'web', 'default', 1, 512, 0, 1, 'stopped', 0 \
+                 FROM namespaces WHERE personal_user_id = ?",
+            )
+            .bind(vm.id.to_string())
+            .bind(user)
+            .execute(&vm.db)
+            .await
+            .unwrap();
+            let spec = VmSpec::default();
+            let images = vm.provisioner.pod_images(&spec.image).await.unwrap();
+            vm.provisioner
+                .create(&vm.id, &vm.id, &spec, &images, PodSecrets::default())
+                .await
+                .unwrap();
+            vm.provisioner.delete_pod(&vm.id).await.unwrap();
+            vm
+        }
+
+        async fn status(&self) -> String {
+            let (status,): (String,) = crate::db::query_as("SELECT status FROM vms WHERE id = ?")
+                .bind(self.id.to_string())
+                .fetch_one(&self.db)
+                .await
+                .unwrap();
+            status
+        }
+
+        async fn set_status(&self, status: &str) {
+            crate::db::query("UPDATE vms SET status = ? WHERE id = ?")
+                .bind(status)
+                .bind(self.id.to_string())
+                .execute(&self.db)
+                .await
+                .unwrap();
+        }
+
+        async fn start(&self) -> ApiResult<String> {
+            let spec = VmSpec::default();
+            self.provisioner
+                .start_vm(&self.id, &self.id, &spec, None)
+                .await
+        }
+
+        async fn maintenance(&self) -> ApiResult<String> {
+            let spec = VmSpec::default();
+            let images = self
+                .provisioner
+                .pinned_pod_images(&self.id, &spec.image)
+                .await?;
+            let secrets = PodSecrets::default();
+            self.provisioner
+                .create_maintenance_pod(&self.db, &self.id, &self.id, &spec, &images, secrets)
+                .await
+        }
+
+        async fn pod(&self) -> Option<String> {
+            self.provisioner.find_pod(&self.id).await.unwrap()?.uid()
+        }
+
+        async fn delete(&self, uid: &str) {
+            self.provisioner
+                .delete_pod_uid(&self.id, uid)
+                .await
+                .unwrap();
+        }
+
+        fn edit_pod(&self, edit: impl FnOnce(&mut serde_json::Value)) {
+            self.cluster
+                .edit(&format!("/pods/{}", pod_name(&self.id)), edit);
+        }
+    }
+
+    #[tokio::test]
+    async fn deleting_by_uid_spares_a_later_pod() {
+        let vm = StoppedVm::new().await;
+        let old = vm.maintenance().await.unwrap();
+        vm.provisioner.delete_pod(&vm.id).await.unwrap();
+        let started = vm.start().await.unwrap();
+        vm.delete(&old).await;
+        assert_eq!(vm.pod().await, Some(started));
+    }
+
+    #[tokio::test]
+    async fn disk_operations_and_starts_wait_for_each_other() {
+        let vm = StoppedVm::new().await;
+        let first = vm.maintenance().await.unwrap();
+        tokio::time::pause();
+        let start = vm.start().await.unwrap_err();
+        assert_eq!(start.status, axum::http::StatusCode::CONFLICT);
+        let second = vm.maintenance().await.unwrap_err();
+        assert_eq!(second.status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(vm.pod().await, Some(first.clone()));
+
+        let (started, ()) = tokio::join!(vm.start(), async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert_eq!(vm.pod().await, Some(first.clone()));
+            vm.delete(&first).await;
+        });
+        assert_eq!(vm.pod().await, Some(started.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn only_a_vm_that_is_off_gives_up_its_pod() {
+        let vm = StoppedVm::new().await;
+        vm.set_status("pending").await;
+        let started = vm.start().await.unwrap();
+        let late = vm.maintenance().await.unwrap_err();
+        assert!(
+            late.message.contains("started in the meantime"),
+            "{}",
+            late.message
+        );
+        assert_eq!(vm.pod().await, Some(started.clone()));
+
+        vm.set_status("stopped").await;
+        let maintenance = vm.maintenance().await.unwrap();
+        assert_ne!(maintenance, started);
+        vm.edit_pod(|pod| {
+            pod["status"] = serde_json::json!({ "phase": "Failed", "reason": "DeadlineExceeded" });
+        });
+        assert_ne!(vm.maintenance().await.unwrap(), maintenance);
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_cleans_up_its_own_pod_only() {
+        let vm = StoppedVm::new().await;
+        let path = format!("/pods/{}", pod_name(&vm.id));
+        let cluster = vm.cluster.clone();
+        let agent = axum::Router::new()
+            .route("/healthz", axum::routing::get(|| async { "ok" }))
+            .route(
+                "/internal/snapshot",
+                axum::routing::post(async move |body: axum::Json<serde_json::Value>| {
+                    if body["name"] == "raced" {
+                        cluster.edit(&path, |pod| pod["metadata"]["uid"] = "started".into());
+                    }
+                    axum::Json(serde_json::json!({ "snapshots": [] }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind(format!("127.0.11.1:{AGENT_PORT}"))
+            .await
+            .unwrap();
+        tokio::spawn(async move { axum::serve(listener, agent).await.unwrap() });
+        for (name, left) in [("plain", None), ("raced", Some("started"))] {
+            let body = kletka_types::SnapshotRequest {
+                op: kletka_types::SnapshotOp::List,
+                name: Some(name.to_string()),
+                memory: false,
+            };
+            let spec = VmSpec::default();
+            let (result, ()) = tokio::join!(
+                vm.provisioner
+                    .snapshot_vm(&vm.db, &vm.id, &vm.id, &spec, true, body),
+                async {
+                    while vm.pod().await.is_none() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    vm.edit_pod(|pod| {
+                        pod["status"] = serde_json::json!({ "podIP": "127.0.11.1" });
+                    });
+                }
+            );
+            result.unwrap();
+            assert_eq!(vm.pod().await.as_deref(), left, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn maintenance_pods_do_not_speak_for_the_vm() {
+        let vm = StoppedVm::new().await;
+        let ready = |intent| {
+            let config = K8sConfig::default();
+            let spec = VmSpec::default();
+            let mut pod = build_pod(&config, &vm.id, &vm.id, &spec, "agent", "guest", intent);
+            pod.status = pod_from_json(serde_json::json!({
+                "phase": "Running", "conditions": [{ "type": "Ready", "status": "True" }]
+            }))
+            .status;
+            pod
+        };
+        vm.set_status("failed").await;
+        vm.provisioner
+            .apply_pod(&vm.db, &ready(PodIntent::Maintain))
+            .await;
+        assert_eq!(vm.status().await, "failed");
+        fail_clone(&vm.db, &vm.id).await;
+        vm.provisioner
+            .apply_pod(&vm.db, &ready(PodIntent::Start))
+            .await;
+        assert_eq!(vm.status().await, "running");
+        fail_clone(&vm.db, &vm.id).await;
+        assert_eq!(vm.status().await, "running");
+        vm.set_status("cloning").await;
+        fail_clone(&vm.db, &vm.id).await;
+        assert_eq!(vm.status().await, "failed");
     }
 }

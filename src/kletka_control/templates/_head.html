@@ -1,6 +1,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{ page_title }}</title>
-<link rel="stylesheet" href="/assets/panel.css">
+<link rel="stylesheet" href="/assets/panel.css?v={{ crate::VERSION }}">
 <script src="/assets/tailwind.js"></script>
-<script>tailwind.config={theme:{extend:{fontFamily:{mono:['"JetBrains Mono"','ui-monospace','SFMono-Regular','Menlo','Consolas','monospace']}}}}</script>
+<script>tailwind.config={corePlugins:{preflight:false},theme:{extend:{fontFamily:{mono:['"JetBrains Mono"','ui-monospace','SFMono-Regular','Menlo','Consolas','monospace']},colors:{surface:'var(--surface)',line:'var(--line)',ink:'var(--ink)',dim:'var(--dim)',muted:'var(--muted)',danger:'var(--accent-ink)'}}}}</script>
+<script src="/assets/htmx.min.js"></script>
+<script type="module" src="/assets/panel.js?v={{ crate::VERSION }}"></script>

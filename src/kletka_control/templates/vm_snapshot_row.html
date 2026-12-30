@@ -1,0 +1,26 @@
+{% import "ui.html" as ui %}
+<tr id="snapshot-row-{{ snapshot.name }}">
+  <td><b>{{ snapshot.name }}</b></td>
+  <td data-label="Created">{{ ui::time(snapshot.created) }}</td>
+  <td data-label="Size">{{ snapshot.size }}</td>
+  <td>
+    <div class="actions">
+      {% if let Some(reason) = vm.needs_stop() %}
+      <button type="button" class="btn btn-sm" disabled title="{{ reason }}">Roll back</button>
+      {% else %}
+      <form method="post" action="/vms/{{ vm.id }}/snapshots/{{ snapshot.name|urlencode }}/rollback" data-ajax data-lock data-danger
+        data-confirm="Roll back to {{ snapshot.name }}?"
+        data-confirm-body="Replaces the disk of {{ vm.name }} with this snapshot. Everything written since then is lost."
+        data-confirm-label="Roll back">
+        <button type="submit" class="btn btn-sm">Roll back</button>
+      </form>
+      {% endif %}
+      <form method="post" action="/vms/{{ vm.id }}/snapshots/{{ snapshot.name|urlencode }}/delete" data-ajax data-lock data-danger data-remove="#snapshot-row-{{ snapshot.name }}"
+        data-confirm="Delete snapshot {{ snapshot.name }}?"
+        data-confirm-body="The VM's current disk is not affected. This can't be undone."
+        data-confirm-label="Delete snapshot">
+        <button type="submit" class="btn btn-sm">Delete</button>
+      </form>
+    </div>
+  </td>
+</tr>

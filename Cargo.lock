@@ -1595,7 +1595,7 @@ dependencies = [
 
 [[package]]
 name = "kletka"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fslock",
  "hex",
@@ -1613,7 +1613,7 @@ dependencies = [
 
 [[package]]
 name = "kletka_cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "clap",
@@ -1638,7 +1638,7 @@ dependencies = [
 
 [[package]]
 name = "kletka_control"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "askama",
@@ -1672,7 +1672,7 @@ dependencies = [
 
 [[package]]
 name = "kletka_image_builder"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "jiff 1.1.1",
@@ -1691,7 +1691,7 @@ dependencies = [
 
 [[package]]
 name = "kletka_runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "kletka",
  "kletka_types",
@@ -1705,8 +1705,9 @@ dependencies = [
 
 [[package]]
 name = "kletka_types"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
+ "base64 0.23.1",
  "jiff 1.1.1",
  "serde",
  "serde_json",
@@ -1715,7 +1716,7 @@ dependencies = [
 
 [[package]]
 name = "kletka_vm_agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "futures-util",

@@ -88,3 +88,99 @@ pub(crate) async fn signup(app: &Router, email: &str) -> (String, String) {
         body["user_id"].as_str().unwrap().to_string(),
     )
 }
+
+/// A response of the web panel.
+pub(crate) struct Page {
+    pub status: StatusCode,
+    pub location: Option<String>,
+    pub cookies: Vec<String>,
+    pub text: String,
+    headers: axum::http::HeaderMap,
+}
+
+impl Page {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|value| value.to_str().ok())
+    }
+}
+
+async fn panel_request(app: &axum::Router, req: axum::http::request::Builder, form: &str) -> Page {
+    let res = app
+        .clone()
+        .oneshot(req.body(Body::from(form.to_string())).unwrap())
+        .await
+        .unwrap();
+    let (parts, body) = res.into_parts();
+    let header = |name| {
+        parts
+            .headers
+            .get_all(name)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .map(|v| v.split(';').next().unwrap_or_default().to_string())
+            .collect::<Vec<_>>()
+    };
+    let bytes = body.collect().await.unwrap().to_bytes();
+    Page {
+        status: parts.status,
+        location: header(axum::http::header::LOCATION).into_iter().next(),
+        cookies: header(axum::http::header::SET_COOKIE),
+        text: String::from_utf8_lossy(&bytes).into_owned(),
+        headers: parts.headers,
+    }
+}
+
+fn panel_builder(method: &str, uri: &str, cookie: &str) -> axum::http::request::Builder {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if !cookie.is_empty() {
+        builder = builder.header("cookie", cookie);
+    }
+    if method == "POST" {
+        builder = builder.header("content-type", "application/x-www-form-urlencoded");
+    }
+    builder
+}
+
+/// A page load or a form submitted without JavaScript.
+pub(crate) async fn panel_send(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    cookie: &str,
+    form: &str,
+) -> Page {
+    panel_request(app, panel_builder(method, uri, cookie), form).await
+}
+
+/// A form submitted by panel.js.
+pub(crate) async fn panel_ajax(app: &axum::Router, uri: &str, cookie: &str, form: &str) -> Page {
+    let builder = panel_builder("POST", uri, cookie).header("hx-request", "true");
+    panel_request(app, builder, form).await
+}
+
+/// What page code with its own request body sends.
+pub(crate) async fn panel_json(
+    app: &axum::Router,
+    uri: &str,
+    cookie: &str,
+    body: serde_json::Value,
+) -> Page {
+    let builder = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("cookie", cookie)
+        .header("content-type", "application/json")
+        .header("hx-request", "true");
+    panel_request(app, builder, &body.to_string()).await
+}
+
+/// Registers an account and returns its session cookie.
+pub(crate) async fn panel_register(app: &axum::Router, email: &str) -> String {
+    let email = email.replace('@', "%40");
+    let form = format!("email={email}&password=test-password-123");
+    let page = panel_send(app, "POST", "/register", "", &form).await;
+    page.cookies
+        .into_iter()
+        .find(|c| c.starts_with("kletka_token="))
+        .expect("session cookie")
+}

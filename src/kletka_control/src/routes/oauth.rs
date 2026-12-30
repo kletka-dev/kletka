@@ -105,6 +105,7 @@ pub async fn start(
 pub(crate) async fn callback(
     State(state): State<AppState>,
     meta: RequestMeta,
+    headers: axum::http::HeaderMap,
     Path(provider): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, CallbackError> {
@@ -151,7 +152,10 @@ pub(crate) async fn callback(
 
     if row.redirect.is_empty() {
         return Ok((
-            [(axum::http::header::SET_COOKIE, set_token_cookie(&token))],
+            [(
+                axum::http::header::SET_COOKIE,
+                set_token_cookie(&headers, &state.auth.oauth.public_url, &token),
+            )],
             Redirect::to("/vms"),
         )
             .into_response());

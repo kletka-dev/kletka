@@ -1,0 +1,16 @@
+[Unit]
+Description=Kletka package installation for attached secrets
+After=kletka-secrets.service kletka-wireguard.service NetworkManager.service
+ConditionPathExists=/usr/local/sbin/kletka-packages
+ConditionPathExists=/etc/kletka/packages
+StartLimitIntervalSec=30min
+StartLimitBurst=5
+
+[Service]
+Type=exec
+ExecStart=/usr/local/sbin/kletka-packages
+Restart=on-failure
+RestartSec=30s
+
+[Install]
+WantedBy=multi-user.target

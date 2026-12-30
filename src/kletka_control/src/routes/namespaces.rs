@@ -138,7 +138,8 @@ pub(crate) async fn remove_member_op(
     member: &str,
 ) -> ApiResult<()> {
     let (target, email) = namespaces::user_by_key(&state.db, member).await?;
-    let role = namespaces::remove_member(&state.db, ns, &user.user_id, &target).await?;
+    let (role, detached) = namespaces::remove_member(&state.db, ns, &user.user_id, &target).await?;
+    crate::secrets::sync_vms(state, &detached).await;
     audit::record(
         &state.db,
         ns_event(user, "namespace.member.remove", meta, ns)

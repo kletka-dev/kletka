@@ -16,16 +16,16 @@ async fn snapshot_op(
 ) -> ApiResult<serde_json::Value> {
     let vm_id = vm.uuid()?;
     let owner_id: Uuid = vm.label_owner()?;
-    state
-        .provisioner
-        .snapshot_vm(
-            &vm_id,
-            &owner_id,
-            &vm.spec(),
-            vm.is_stopped_or_failed(),
-            body,
-        )
-        .await
+    let (provisioner, db, spec) = (state.provisioner.clone(), state.db.clone(), vm.spec());
+    let maintenance = vm.is_stopped_or_failed();
+    // Runs to the end even if the client goes away, or its maintenance pod would be left behind.
+    tokio::spawn(async move {
+        provisioner
+            .snapshot_vm(&db, &vm_id, &owner_id, &spec, maintenance, body)
+            .await
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("snapshot task failed: {err}")))?
 }
 
 pub async fn list(

@@ -1,0 +1,7 @@
+{% if let Some(error) = error %}
+<p class="notice notice-bad mb-4" role="alert">{{ error }}</p>
+{% endif %}
+{% for provider in providers %}
+<a href="/login/oauth/{{ provider.id }}" class="btn mb-2 w-full">Continue with {{ provider.label }}</a>
+{% endfor %}
+{% if password && !providers.is_empty() %}<div class="or">or</div>{% endif %}

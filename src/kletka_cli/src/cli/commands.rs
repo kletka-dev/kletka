@@ -74,6 +74,7 @@ pub(super) async fn dispatch(cli: &Cli) -> CliResult<ExitCode> {
             no_nat,
             wireguard_config,
             ssh_keys,
+            secrets,
             idle_timeout,
         } => {
             let name = name.clone().filter(|name| !name.trim().is_empty());
@@ -96,6 +97,7 @@ pub(super) async fn dispatch(cli: &Cli) -> CliResult<ExitCode> {
                     .map(|path| read_ssh_key(path))
                     .collect::<Result<Vec<_>, _>>()?,
                 idle_timeout_secs: idle_timeout.and_then(IdleTimeout::secs),
+                secrets: secrets.clone(),
             };
             ctx.create(&request).await
         }
@@ -143,6 +145,7 @@ pub(super) async fn dispatch(cli: &Cli) -> CliResult<ExitCode> {
         Command::Published { name } => ctx.published(name.clone()).await,
         Command::Unpublish { name, target } => ctx.unpublish(name.clone(), target).await,
         Command::Snapshot { name, command } => ctx.snapshot(name.clone(), command).await,
+        Command::Secret { command } => ctx.secret(command).await,
         Command::Login { .. } | Command::Logout | Command::Completions { .. } => unreachable!(),
     }
 }
@@ -284,7 +287,7 @@ async fn login_password(url: &str, email: Option<&str>, password: Option<&str>) 
     Ok(ExitCode::SUCCESS)
 }
 
-fn prompt_error(err: inquire::InquireError) -> CliError {
+pub(super) fn prompt_error(err: inquire::InquireError) -> CliError {
     use inquire::InquireError;
     match err {
         InquireError::OperationCanceled | InquireError::OperationInterrupted => {
@@ -384,13 +387,17 @@ fn compare_versions(local: &[u64], remote: &[u64]) -> std::cmp::Ordering {
         .unwrap_or(std::cmp::Ordering::Equal)
 }
 
-struct Ctx {
-    client: Client,
+pub(super) struct Ctx {
+    pub(super) client: Client,
     json: bool,
 }
 
 impl Ctx {
-    fn output(&self, json: &impl serde::Serialize, text: impl FnOnce()) -> CliResult<ExitCode> {
+    pub(super) fn output(
+        &self,
+        json: &impl serde::Serialize,
+        text: impl FnOnce(),
+    ) -> CliResult<ExitCode> {
         if self.json {
             return print_json(json);
         }
@@ -410,7 +417,7 @@ impl Ctx {
         }
     }
 
-    async fn resolve(&self, name: Option<String>) -> CliResult<Vm> {
+    pub(super) async fn resolve(&self, name: Option<String>) -> CliResult<Vm> {
         let mut vms = self.client.list().await?;
         if let Some(namespace) = self.client.namespace() {
             vms.retain(|vm| vm.namespace.as_deref() == Some(namespace));

@@ -1,61 +1,27 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-{% let page_title = "Register" %}
-{% include "_head.html" %}
-<script src="/assets/htmx.min.js"></script>
-</head>
-<body class="flex min-h-screen flex-col items-center justify-center bg-[#05080a] px-4 py-10 font-mono text-slate-200 antialiased">
-<main class="w-full max-w-sm">
-  <div class="mb-8 flex flex-col items-center gap-3 text-center">
-    <svg class="h-12 w-12 text-slate-300" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
-      <path d="M4 20h16"/>
-      <path d="M6 20v-8a6 6 0 0 1 12 0v8"/>
-      <path d="M9.2 7.6V20"/>
-      <path d="M14.8 7.6V20"/>
-      <circle cx="12" cy="16.5" r="1.1" fill="#e5484d" stroke="none"/>
-    </svg>
-    <div>
-      <p class="text-xl font-bold tracking-tight text-white">kletka</p>
-    </div>
+{% extends "auth.html" %}
+{% block title %}Register{% endblock %}
+{% block content %}
+{% if require_approval %}
+<p class="notice mb-4">A platform admin has to approve new accounts before they can log in.</p>
+{% endif %}
+{% include "_auth_form.html" %}
+{% if password %}
+<form method="post" action="/register" class="stack">
+  <div>
+    <label for="email">Email</label>
+    <input id="email" name="email" type="email" required autocomplete="username" value="{{ email }}"{% if email.is_empty() %} autofocus{% endif %} class="field">
   </div>
-  <section class="rounded-xl border border-[#1c2429] bg-[#0b0f12] p-8">
-    {% if error.is_some() %}
-    <div class="mb-4 rounded-md border border-[#7f2b2f] bg-[#150a0c] px-3 py-2.5 text-sm text-[#ff8a8d]">{{ error.as_deref().unwrap_or("") }}</div>
-    {% endif %}
-    {% if providers.is_empty() && !password %}
-    <p class="text-sm text-[#ff8a8d]">This deployment has no sign-up methods enabled.</p>
-    {% endif %}
-    {% if require_approval %}
-    <p class="mb-3 rounded-md border border-[#1c2429] bg-[#141c23] px-3 py-2 text-xs text-slate-400">
-      New accounts need approval by a platform admin before they can sign in.
-    </p>
-    {% endif %}
-    {% for provider in providers %}
-    <a href="/login/oauth/{{ provider.id }}" class="btn btn-ghost mb-2 w-full">Sign up with {{ provider.label }}</a>
-    {% endfor %}
-    {% if password %}
-    {% if !providers.is_empty() %}
-    <div class="my-5 flex items-center gap-3">
-      <span class="h-px flex-1 bg-[#1c2429]"></span>
-      <span class="text-xs text-slate-600">or with email</span>
-      <span class="h-px flex-1 bg-[#1c2429]"></span>
-    </div>
-    {% endif %}
-    <form method="post" action="/register" class="space-y-4">
-      <div>
-        <label class="mb-1.5 block text-xs text-slate-500" for="email">Email</label>
-        <input id="email" name="email" type="email" required autocomplete="username" placeholder="you@example.com" class="field">
-      </div>
-      <div>
-        <label class="mb-1.5 block text-xs text-slate-500" for="password">Password</label>
-        <input id="password" name="password" type="password" required autocomplete="new-password" placeholder="min 8 characters" class="field">
-      </div>
-      <button type="submit" class="btn btn-danger w-full">Create account</button>
-    </form>
-    <p class="mt-5 text-center text-xs text-slate-500">Have an account? <a class="text-slate-300 underline underline-offset-4 hover:text-white" href="/login">Log in</a></p>
-    {% endif %}
-  </section>
-</main>
-</body>
-</html>
+  <div>
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" required minlength="8" autocomplete="new-password" aria-describedby="password-hint"{% if !email.is_empty() %} autofocus{% endif %} class="field">
+    <p class="hint" id="password-hint">At least 8 characters</p>
+  </div>
+  <button type="submit" class="btn btn-primary w-full">Create account</button>
+</form>
+{% else if providers.is_empty() %}
+<p class="text-sm text-danger">This server has no sign-up method enabled.</p>
+{% endif %}
+{% endblock %}
+{% block foot %}
+<p class="auth-foot">Have an account? <a href="/login">Log in</a></p>
+{% endblock %}

@@ -1,0 +1,42 @@
+<div class="columns">
+  <div class="stack-lg">
+    <section id="vm-exec" class="card" data-live>
+      <div class="card-head"><h2>Run a command</h2></div>
+      {% if let Some(reason) = vm.needs_running() %}
+      <p class="card-empty">{{ reason }}</p>
+      {% else %}
+      <form class="card-body" data-exec>
+        <div class="inline-form">
+          <input name="cmd" required placeholder="uname -a" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Command" class="field">
+          <button type="submit" class="btn">Run</button>
+        </div>
+        <pre class="output" data-output aria-live="polite" hidden></pre>
+      </form>
+      {% endif %}
+    </section>
+    <section id="vm-recent" class="card" data-live>
+      <div class="card-head"><h2>Recent activity</h2>{% if !activity.is_empty() %}<a href="/vms/{{ vm.id }}/activity">All activity</a>{% endif %}</div>
+      {% if activity.is_empty() %}
+      <p class="card-empty">No activity recorded.</p>
+      {% else %}
+      {{ ui::activity(activity, false) }}
+      {% endif %}
+    </section>
+  </div>
+  <section id="vm-facts" class="card" data-live>
+    <div class="card-head"><h2>Details</h2></div>
+    <dl class="facts">
+      <div><dt>ID</dt><dd><span class="truncate" title="{{ vm.id }}">{{ vm.id }}</span>{{ ui::copy(vm.id, "Copy ID") }}</dd></div>
+      <div><dt>Namespace</dt><dd>{{ vm.namespace }}</dd></div>
+      <div><dt>Image</dt><dd>{{ vm.image }}</dd></div>
+      <div><dt>vCPU</dt><dd>{{ vm.vcpu }}</dd></div>
+      <div><dt>Memory</dt><dd>{{ vm.memory }}</dd></div>
+      <div><dt>Disk</dt><dd>{{ vm.disk }}</dd></div>
+      <div><dt>Network</dt><dd>{% if vm.nat %}NAT{% else %}None{% endif %}</dd></div>
+      <div><dt>Stop when idle</dt><dd>{{ vm.idle }}</dd></div>
+      <div><dt>Last active</dt><dd>{% if let Some(at) = vm.last_active %}{{ ui::time(at) }}{% else %}Never{% endif %}</dd></div>
+      <div><dt>Created</dt><dd>{{ ui::time(vm.created) }}</dd></div>
+      {% if !vm.pod.is_empty() %}<div><dt>Pod</dt><dd><span class="truncate" title="{{ vm.pod }}">{{ vm.pod }}</span></dd></div>{% endif %}
+    </dl>
+  </section>
+</div>

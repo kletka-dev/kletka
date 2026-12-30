@@ -1,0 +1,76 @@
+<div class="stack-lg">
+  <section id="vm-ports" class="card list-card" data-live>
+    <div class="card-head">
+      <h2>Published ports</h2>
+      {% if let Some(list) = publications %}{{ ui::open_button("publish-port", "Publish port", vm.publish_block(list.len())) }}{% endif %}
+    </div>
+    {% if let Some(list) = publications %}
+    {% if list.is_empty() %}
+    <p class="card-empty">No published ports. Publishing gives a port its own public URL.</p>
+    {% else %}
+    <table class="table table-stack">
+      <thead><tr><th>Port</th><th>URL</th><th>Published</th><th><span class="sr-only">Actions</span></th></tr></thead>
+      <tbody>
+        {% for p in list %}
+        <tr>
+          <td><b>{{ p.port }}</b></td>
+          <td data-label="URL"><span class="with-copy"><a href="{{ p.url }}" target="_blank" rel="noopener noreferrer">{{ p.url }}</a>{{ ui::copy(p.url, "Copy URL") }}</span></td>
+          <td data-label="Published">{{ ui::time(p.created) }}</td>
+          <td>
+            <div class="actions">
+              <form method="post" action="/vms/{{ vm.id }}/publish/{{ p.name }}/delete" data-ajax
+                data-confirm="Unpublish port {{ p.port }}?"
+                data-confirm-body="{{ p.url }} stops working. Publishing the port again gives it a new URL."
+                data-confirm-label="Unpublish">
+                <button type="submit" class="btn btn-sm">Unpublish</button>
+              </form>
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+    {% else %}
+    <p class="card-empty">Publishing is off on this server. An operator has to set KLETKA_PUBLISH_DOMAIN.</p>
+    {% endif %}
+  </section>
+
+  <section id="vm-wireguard" class="card" data-live>
+    <div class="setting">
+      <div>
+        <h2>WireGuard</h2>
+        <p>Sends all of the VM's traffic through a tunnel. A saved configuration is never shown again because it holds a private key.</p>
+      </div>
+      {% if let Some(reason) = vm.wireguard_block() %}
+      <span class="blocked"><button type="button" class="btn" disabled>Set configuration</button><small>{{ reason }}</small></span>
+      {% else %}
+      <div class="actions">
+        <form method="post" action="/vms/{{ vm.id }}/wireguard" data-ajax
+          data-confirm="Remove the WireGuard configuration?"
+          data-confirm-body="{{ vm.name }} goes back to reaching the internet directly."
+          data-confirm-label="Remove configuration">
+          <input type="hidden" name="clear" value="1">
+          <button type="submit" class="btn">Remove</button>
+        </form>
+        <button type="button" class="btn" data-modal="set-wireguard">Set configuration</button>
+      </div>
+      {% endif %}
+    </div>
+  </section>
+</div>
+
+{% call ui::modal("publish-port", "Publish a port", "/vms/{}/publish"|format(vm.id), "Publish") %}
+<div>
+  <label for="publish-port-number">Port</label>
+  <input id="publish-port-number" name="port" inputmode="numeric" required maxlength="5" autocomplete="off" placeholder="8080" aria-describedby="publish-port-hint" class="field">
+  <p class="hint" id="publish-port-hint">The HTTP port your service listens on inside the VM. Anyone with the URL can reach it.</p>
+</div>
+{% endcall %}
+{% call ui::modal("set-wireguard", "WireGuard configuration", "/vms/{}/wireguard"|format(vm.id), "Save") %}
+<div>
+  <label for="wireguard-config">Configuration</label>
+  <textarea id="wireguard-config" name="wireguard_config" rows="10" required spellcheck="false" autocomplete="off" placeholder="[Interface]&#10;PrivateKey = …&#10;Address = …&#10;&#10;[Peer]&#10;PublicKey = …&#10;Endpoint = host:port&#10;AllowedIPs = 0.0.0.0/0, ::/0" aria-describedby="wireguard-hint" class="field"></textarea>
+  <p class="hint" id="wireguard-hint">Replaces any saved configuration. A peer needs AllowedIPs = 0.0.0.0/0.</p>
+</div>
+{% endcall %}

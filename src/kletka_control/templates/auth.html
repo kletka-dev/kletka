@@ -1,0 +1,17 @@
+{% import "ui.html" as ui %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<title>{% block title %}{% endblock %} · kletka</title>
+{% include "_head.html" %}
+</head>
+<body>
+<main class="auth">
+  <div class="auth-logo">{{ ui::logo() }}<span>kletka</span></div>
+  <section class="card auth-card">
+    {% block content %}{% endblock %}
+  </section>
+  {% block foot %}{% endblock %}
+</main>
+</body>
+</html>

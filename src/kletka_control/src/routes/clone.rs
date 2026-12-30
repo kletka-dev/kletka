@@ -6,6 +6,7 @@ use uuid::Uuid;
 use crate::audit::{self, Event, RequestMeta};
 use crate::auth::UserContext;
 use crate::error::{ApiError, ApiResult};
+use crate::k8s::ClonePods;
 use crate::routes::vms::{default_vm_name, fetch_vm, find_vm, vm_wire};
 use crate::state::AppState;
 
@@ -102,6 +103,7 @@ pub(crate) async fn clone_internal(
         )));
     }
     insert?;
+    crate::secrets::clone_tx(&mut tx, &user.user_id, &src_id, &dest_id).await?;
     tx.commit().await?;
 
     let job = CloneJob {
@@ -115,9 +117,10 @@ pub(crate) async fn clone_internal(
         dest_name: name.clone(),
         meta: meta.clone(),
     };
-    if let Err(err) = state
+    let pods = match state
         .provisioner
         .start_clone(
+            &state.db,
             &job.dest_spec,
             &job.src_spec,
             &job.dest_id,
@@ -126,14 +129,17 @@ pub(crate) async fn clone_internal(
         )
         .await
     {
-        rollback_clone(state, &job, &err.message).await;
-        return Err(err);
-    }
+        Ok(pods) => pods,
+        Err(err) => {
+            rollback_clone(state, &job, &err.message).await;
+            return Err(err);
+        }
+    };
 
     let task_state = state.clone();
     let task_job = job.clone();
     tokio::spawn(async move {
-        run_clone(task_state, task_job).await;
+        run_clone(task_state, task_job, pods).await;
     });
     tracing::info!(from = %src.name, into = %name, "clone started");
     vm_wire(
@@ -153,7 +159,7 @@ pub async fn clone(
     Ok(Json(clone_internal(&state, &user, &id, &req, &meta).await?))
 }
 
-async fn run_clone(state: AppState, job: CloneJob) {
+async fn run_clone(state: AppState, job: CloneJob, pods: ClonePods) {
     match copy_disk(&state, &job).await {
         Ok(copied) => {
             let finalized = crate::db::query(
@@ -164,10 +170,8 @@ async fn run_clone(state: AppState, job: CloneJob) {
             .await
             .map(|result| result.rows_affected())
             .unwrap_or(0);
-            src_maintenance_pod_reap(&state, &job).await;
-            if let Err(err) = state.provisioner.delete_pod(&job.dest_id).await {
-                tracing::warn!(vm = %job.dest_id, %err, "clone target maintenance pod delete failed");
-            }
+            reap_pod(&state, &job.src_id, &pods.src).await;
+            reap_pod(&state, &job.dest_id, &pods.dest).await;
             if finalized == 0 {
                 tracing::info!(
                     vm = %job.dest_id,
@@ -201,7 +205,7 @@ async fn run_clone(state: AppState, job: CloneJob) {
                 "clone copy failed; rolling the destination back"
             );
             rollback_clone(&state, &job, &err.message).await;
-            src_maintenance_pod_reap(&state, &job).await;
+            reap_pod(&state, &job.src_id, &pods.src).await;
         }
     }
 }
@@ -266,23 +270,9 @@ async fn rollback_clone(state: &AppState, job: &CloneJob, why: &str) {
     .await;
 }
 
-async fn src_maintenance_pod_reap(state: &AppState, job: &CloneJob) {
-    let status: Option<(String,)> = match crate::db::query_as("SELECT status FROM vms WHERE id = ?")
-        .bind(job.src_id.to_string())
-        .fetch_optional(&state.db)
-        .await
-    {
-        Ok(status) => status,
-        Err(err) => {
-            tracing::warn!(%err, "clone cleanup: source status lookup failed");
-            return;
-        }
-    };
-    if status.map(|(status,)| status) != Some("stopped".to_string()) {
-        return;
-    }
-    if let Err(err) = state.provisioner.delete_pod(&job.src_id).await {
-        tracing::warn!(vm = %job.src_id, %err, "clone source maintenance pod delete failed");
+async fn reap_pod(state: &AppState, vm_id: &Uuid, pod: &str) {
+    if let Err(err) = state.provisioner.delete_pod_uid(vm_id, pod).await {
+        tracing::warn!(vm = %vm_id, %err, "clone maintenance pod delete failed");
     }
 }
 

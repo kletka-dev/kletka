@@ -1,0 +1,5 @@
+<div id="create-sizes" class="stack" data-live>
+  {{ ui::picker("vm-vcpu", "vcpu", "vCPU", list.create.vcpu, "") }}
+  {{ ui::picker("vm-memory", "memory_mib", "Memory", list.create.memory, "MiB") }}
+  {{ ui::picker("vm-disk", "disk_mib", "Disk", list.create.disk, "MiB") }}
+</div>

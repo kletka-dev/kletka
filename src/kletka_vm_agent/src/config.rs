@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use kletka_types::VmSpec;
+use kletka_types::secrets::SecretContents;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -22,6 +23,7 @@ pub struct Config {
     pub rebase: bool,
     pub autostart: bool,
     pub wireguard_config: Option<String>,
+    pub secrets: Option<SecretContents>,
 }
 
 use kletka_types::{env_bool, env_parse, env_var as env};
@@ -34,6 +36,32 @@ fn read_optional_file(path_var: &str, what: &str) -> Result<Option<String>, Stri
         Ok(contents) => Ok(Some(contents)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(format!("cannot read {what}: {err}")),
+    }
+}
+
+/// Broken secrets must not keep the VM from booting.
+fn read_secrets() -> Option<SecretContents> {
+    let raw = match read_optional_file("KLETKA_VM_SECRETS", "secrets") {
+        Ok(raw) => raw.filter(|raw| !raw.trim().is_empty())?,
+        Err(err) => {
+            tracing::error!(%err, "starting without secrets");
+            return None;
+        }
+    };
+    parse_secrets(&raw)
+}
+
+fn parse_secrets(raw: &str) -> Option<SecretContents> {
+    match serde_json::from_str(raw) {
+        Ok(secrets) => Some(secrets),
+        Err(err) => {
+            tracing::error!(
+                line = err.line(),
+                column = err.column(),
+                "secrets are not readable; starting without them"
+            );
+            None
+        }
     }
 }
 
@@ -69,6 +97,7 @@ impl Config {
             rebase: env_bool("KLETKA_VM_REBASE", false),
             autostart: env_bool("KLETKA_VM_AUTOSTART", true),
             wireguard_config,
+            secrets: read_secrets(),
             authorized_keys,
         })
     }
@@ -107,6 +136,7 @@ pub(crate) fn test_config() -> Config {
         rebase: false,
         autostart: true,
         wireguard_config: None,
+        secrets: None,
         authorized_keys: String::new(),
     }
 }
@@ -123,6 +153,19 @@ mod tests {
         assert_eq!(spec.image, "default");
         assert_eq!(spec.memory_mib, 1024);
         assert!(spec.nat);
+    }
+
+    #[test]
+    fn unreadable_secrets_are_dropped() {
+        let secrets = parse_secrets(r#"{"env": {"TOKEN": "hunter2"}}"#).unwrap();
+        assert_eq!(secrets.env["TOKEN"].expose(), "hunter2");
+        assert!(parse_secrets(r#"{"env": 1}"#).is_none());
+
+        let config = Config {
+            secrets: Some(secrets),
+            ..test_config()
+        };
+        assert!(!format!("{config:?}").contains("hunter2"));
     }
 
     #[test]

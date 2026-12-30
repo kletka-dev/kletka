@@ -44,8 +44,38 @@ pub fn token_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
     None
 }
 
-pub fn set_token_cookie(token: &str) -> String {
-    format!("{TOKEN_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000")
+/// Whether the browser came over HTTPS. Its Origin is the best witness; a plain page load has none,
+/// and is then judged by the proxy in front, or by the configured URL.
+fn over_https(headers: &axum::http::HeaderMap, public_url: &str) -> bool {
+    let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    if let Some(origin) = text("origin").filter(|origin| *origin != "null") {
+        return origin.starts_with("https://");
+    }
+    match text("x-forwarded-proto") {
+        Some(proto) => proto
+            .split(',')
+            .next()
+            .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https")),
+        None => public_url.starts_with("https://"),
+    }
+}
+
+pub fn session_cookie(
+    headers: &axum::http::HeaderMap,
+    public_url: &str,
+    name: &str,
+    value: &str,
+    max_age_secs: u32,
+) -> String {
+    let secure = match over_https(headers, public_url) {
+        true => "; Secure",
+        false => "",
+    };
+    format!("{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age_secs}{secure}")
+}
+
+pub fn set_token_cookie(headers: &axum::http::HeaderMap, public_url: &str, token: &str) -> String {
+    session_cookie(headers, public_url, TOKEN_COOKIE, token, 30 * 24 * 60 * 60)
 }
 
 pub fn clear_token_cookie() -> String {

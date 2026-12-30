@@ -1,0 +1,8 @@
+{% import "ui.html" as ui %}
+<table class="table table-stack">
+  <thead><tr><th>Name</th><th>Created</th><th>Size</th><th><span class="sr-only">Actions</span></th></tr></thead>
+  <tbody id="snapshot-rows">
+    {% for snapshot in snapshots %}{% include "vm_snapshot_row.html" %}{% endfor %}
+  </tbody>
+</table>
+<p class="card-empty when-empty">No snapshots.</p>

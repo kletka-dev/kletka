@@ -1,0 +1,40 @@
+{% import "ui.html" as ui %}
+<div id="vm-meters" class="meters" data-live>{{ ui::meters(list.meters) }}</div>
+
+<div class="toolbar">
+  <div class="search">
+    {{ ui::icon("search") }}
+    <input type="search" class="field" placeholder="Search VMs" aria-label="Search VMs" autocomplete="off" data-filter="#vm-rows">
+  </div>
+  <div id="vm-counts" class="chips" data-live>
+    {% if list.vms.len() > 1 %}
+    <button type="button" class="chip" data-status="" aria-pressed="true">All <b>{{ list.vms.len() }}</b></button>
+    {% for c in list.counts %}
+    <button type="button" class="chip" data-status="{{ c.status }}" aria-pressed="false">{{ c.status }} <b>{{ c.count }}</b></button>
+    {% endfor %}
+    {% endif %}
+  </div>
+</div>
+
+<div class="card list-card">
+  <table class="table vm-table">
+    <thead>
+      <tr><th>Name</th><th>Status</th><th>Size</th><th>Last active</th><th><span class="sr-only">Actions</span></th></tr>
+    </thead>
+    <tbody id="vm-rows" data-live="list">
+      {% for vm in list.vms %}{% include "vm_row.html" %}{% endfor %}
+    </tbody>
+  </table>
+  <p class="no-match" data-no-match hidden>No VMs match.</p>
+</div>
+
+<div id="vm-empty" data-live>
+  {% if list.vms.is_empty() %}
+  <div class="empty">
+    <h2>No VMs in {{ list.namespace }}</h2>
+    {% if list.create.blocked.is_none() %}
+    <button type="button" class="btn btn-primary" data-modal="create-vm">{{ ui::icon("plus") }}Create VM</button>
+    {% endif %}
+  </div>
+  {% endif %}
+</div>

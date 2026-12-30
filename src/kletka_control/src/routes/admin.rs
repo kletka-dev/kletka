@@ -258,11 +258,13 @@ pub(crate) async fn apply_user_delete(
         .bind(user_id.to_string())
         .execute(&mut *tx)
         .await?;
+    let vms = crate::secrets::delete_contents_of_user(state, &mut tx, &user_id).await?;
     crate::db::query("DELETE FROM users WHERE id = ?")
         .bind(user_id.to_string())
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    crate::secrets::sync_vms(state, &vms).await;
     audit::record(
         &state.db,
         Event::user(user_id, "account.delete", meta)

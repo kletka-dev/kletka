@@ -142,6 +142,7 @@ async fn ensure_vm(runtime: &Arc<VmRuntime>, config: &Config) -> Result<(), Runt
                     config.vm_name.as_deref(),
                     config.wireguard_config.as_deref(),
                     config.authorized_keys(),
+                    config.secrets.as_ref(),
                 )
                 .await
                 .map(|_| ())
@@ -156,6 +157,7 @@ async fn ensure_vm(runtime: &Arc<VmRuntime>, config: &Config) -> Result<(), Runt
                     config.vm_name.as_deref(),
                     config.wireguard_config.as_deref(),
                     config.authorized_keys(),
+                    config.secrets.as_ref(),
                 )
                 .await
                 .map(|_| ())

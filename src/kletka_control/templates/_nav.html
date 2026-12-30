@@ -1,86 +1,27 @@
-<div class="flex min-h-screen flex-col md:flex-row">
-  <aside class="flex shrink-0 flex-col border-b border-[#161d23] bg-[#070b0e] md:sticky md:top-0 md:h-screen md:w-64 md:border-b-0 md:border-r">
-    <div class="flex items-center gap-3 px-5 py-5">
-      <svg class="h-7 w-7 shrink-0 text-slate-300" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
-        <path d="M4 20h16"/>
-        <path d="M6 20v-8a6 6 0 0 1 12 0v8"/>
-        <path d="M9.2 7.6V20"/>
-        <path d="M14.8 7.6V20"/>
-        <circle cx="12" cy="16.5" r="1.1" fill="#e5484d" stroke="none"/>
-      </svg>
-      <a href="/vms" class="text-lg font-bold tracking-tight text-white">kletka</a>
-    </div>
-    <nav class="flex gap-1 overflow-x-auto px-3 pb-3 md:flex-col md:overflow-visible md:pb-0">
-      {% if active == "vms" %}
-      <a href="/vms" class="flex shrink-0 items-center gap-2.5 rounded-md bg-[#10171d] px-3 py-2 text-sm text-slate-100">
-        <svg class="h-[18px] w-[18px] shrink-0 text-slate-300" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8"/><path d="M12 16v4"/></svg>
-        Machines
-      </a>
-      {% else %}
-      <a href="/vms" class="flex shrink-0 items-center gap-2.5 rounded-md px-3 py-2 text-sm text-slate-500 transition-colors hover:bg-[#0d1419] hover:text-slate-200">
-        <svg class="h-[18px] w-[18px] shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8"/><path d="M12 16v4"/></svg>
-        Machines
-      </a>
-      {% endif %}
-      {% if active == "namespaces" %}
-      <a href="/namespaces" class="flex shrink-0 items-center gap-2.5 rounded-md bg-[#10171d] px-3 py-2 text-sm text-slate-100">
-        <svg class="h-[18px] w-[18px] shrink-0 text-slate-300" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg>
-        Namespaces
-      </a>
-      {% else %}
-      <a href="/namespaces" class="flex shrink-0 items-center gap-2.5 rounded-md px-3 py-2 text-sm text-slate-500 transition-colors hover:bg-[#0d1419] hover:text-slate-200">
-        <svg class="h-[18px] w-[18px] shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg>
-        Namespaces
-      </a>
-      {% endif %}
-      {% if nav.platform_admin %}
-      {% if active == "admin" %}
-      <a href="/admin" class="flex shrink-0 items-center gap-2.5 rounded-md bg-[#10171d] px-3 py-2 text-sm text-slate-100">
-        <svg class="h-[18px] w-[18px] shrink-0 text-slate-300" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M12 2.8v3"/><path d="M12 18.2v3"/><path d="M2.8 12h3"/><path d="M18.2 12h3"/><path d="M5.5 5.5l2.1 2.1"/><path d="M16.4 16.4l2.1 2.1"/><path d="M18.5 5.5l-2.1 2.1"/><path d="M7.6 16.4l-2.1 2.1"/></svg>
-        Admin
-      </a>
-      {% else %}
-      <a href="/admin" class="flex shrink-0 items-center gap-2.5 rounded-md px-3 py-2 text-sm text-slate-500 transition-colors hover:bg-[#0d1419] hover:text-slate-200">
-        <svg class="h-[18px] w-[18px] shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M12 2.8v3"/><path d="M12 18.2v3"/><path d="M2.8 12h3"/><path d="M18.2 12h3"/><path d="M5.5 5.5l2.1 2.1"/><path d="M16.4 16.4l2.1 2.1"/><path d="M18.5 5.5l-2.1 2.1"/><path d="M7.6 16.4l-2.1 2.1"/></svg>
-        Admin
-      </a>
-      {% endif %}
-      {% endif %}
-    </nav>
-    <div class="mt-auto hidden md:block">
-<!--
-      <div class="px-4 pb-4">
-        <div class="flavor aspect-[4/3] rounded-lg border border-[#161d23]">
-          <img src="/assets/flavor/sidebar.png" alt="" onerror="this.remove()">
-        </div>
-      </div>
--->
-      <div class="border-t border-[#161d23] p-4">
-        <form method="post" action="/ns/switch" class="space-y-2">
-          <label for="ns-switch" class="block text-[10px] uppercase tracking-[0.14em] text-slate-600">Namespace</label>
-          <select id="ns-switch" name="namespace" onchange="this.form.submit()" class="field py-1.5 text-xs">
-            {% for opt in nav.options %}
-            <option value="{{ opt.id }}"{% if opt.current %} selected{% endif %}>{{ opt.name }} ({{ opt.role }})</option>
-            {% endfor %}
-          </select>
-          <noscript><button type="submit" class="text-xs text-slate-500 underline">Switch</button></noscript>
-        </form>
-        <div class="mt-4 flex items-center justify-between gap-3">
-          <span class="truncate text-xs text-slate-500" title="{{ nav.email }}">{{ nav.email }}</span>
-          <form method="post" action="/logout"><button type="submit" class="shrink-0 text-xs text-slate-500 transition-colors hover:text-slate-200">Log out</button></form>
-        </div>
-      </div>
-    </div>
-    <div class="flex items-center gap-3 px-4 pb-3 md:hidden">
-      <form method="post" action="/ns/switch" class="flex min-w-0 flex-1 items-center gap-2">
-        <label for="ns-switch-mobile" class="shrink-0 text-[10px] uppercase tracking-[0.14em] text-slate-600">Namespace</label>
-        <select id="ns-switch-mobile" name="namespace" onchange="this.form.submit()" class="field min-w-0 flex-1 py-1.5 text-xs">
-          {% for opt in nav.options %}
-          <option value="{{ opt.id }}"{% if opt.current %} selected{% endif %}>{{ opt.name }} ({{ opt.role }})</option>
-          {% endfor %}
-        </select>
-      </form>
-      <form method="post" action="/logout"><button type="submit" class="shrink-0 text-xs text-slate-500">Log out</button></form>
-    </div>
-  </aside>
-  <div class="min-w-0 flex-1">
+<aside class="sidebar">
+  <a href="/vms" class="brand">{{ ui::logo() }}<span>kletka</span></a>
+  <details class="ns-switch" data-menu>
+    <summary aria-label="Namespace {{ nav.namespace }}, switch">
+      <span class="ns-switch-text"><small>Namespace</small><b>{{ nav.namespace }}</b></span>
+      {{ ui::icon("chevron") }}
+    </summary>
+    <form method="post" action="/ns/switch" class="menu" data-menu-panel="fill">
+      {% for opt in nav.options %}
+      <button type="submit" name="namespace" value="{{ opt.id }}" class="menu-item"{% if opt.current %} aria-current="true"{% endif %}><span>{{ opt.name }}</span><small>{{ opt.role }}</small></button>
+      {% endfor %}
+    </form>
+  </details>
+  <nav class="nav" aria-label="Main">
+    <a href="/vms"{% if nav.active == "vms" %} aria-current="page"{% endif %}>{{ ui::icon("vm") }}VMs</a>
+    <a href="/namespaces"{% if nav.active == "namespaces" %} aria-current="page"{% endif %}>{{ ui::icon("namespace") }}Namespaces</a>
+    {% if nav.platform_admin %}
+    <a href="/admin"{% if nav.active == "admin" %} aria-current="page"{% endif %}>{{ ui::icon("admin") }}Admin</a>
+    {% endif %}
+    <span class="nav-label">Account</span>
+    <a href="/secrets"{% if nav.active == "secrets" %} aria-current="page"{% endif %}>{{ ui::icon("secret") }}Secrets</a>
+  </nav>
+  <div class="account">
+    <span title="{{ nav.email }}">{{ nav.email }}</span>
+    <form method="post" action="/logout"><button type="submit" class="link">Log out</button></form>
+  </div>
+</aside>

@@ -1,0 +1,7 @@
+{% extends "auth.html" %}
+{% block title %}Error{% endblock %}
+{% block content %}
+<h1 class="card-title">That didn't work</h1>
+<p class="mt-3 text-sm text-dim">{{ message }}</p>
+<a href="/vms" class="btn mt-5 w-full">Go to VMs</a>
+{% endblock %}

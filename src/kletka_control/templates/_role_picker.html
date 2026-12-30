@@ -1,0 +1,10 @@
+<fieldset class="field-group">
+  <legend>Role</legend>
+  <div class="options">
+    {% for role in grantable %}
+    <label><input type="radio" name="role" value="{{ role }}"{% if *role == Role::Member %} checked{% endif %}><span><b>{{ role }}</b><small>
+      {%- match role %}{% when Role::Member %}Creates VMs and uses every VM in the namespace{% when Role::Admin %}Also destroys any VM and manages members{% when Role::Owner %}Also renames and deletes the namespace{% endmatch -%}
+    </small></span></label>
+    {% endfor %}
+  </div>
+</fieldset>

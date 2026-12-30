@@ -1,0 +1,68 @@
+#!/bin/bash
+
+# Installs the packages listed by attached secrets, when some are missing. Nothing is ever removed.
+
+set -uo pipefail
+
+list="/etc/kletka/packages"
+
+log() {
+    echo "kletka-packages: $*"
+}
+
+[ -s "$list" ] || exit 0
+
+if command -v dnf > /dev/null; then
+    installed() { rpm -q --whatprovides -- "$1" > /dev/null 2>&1; }
+    prepare() { :; }
+    install_packages() { dnf -y install -- "$@"; }
+elif command -v apt-get > /dev/null; then
+    export DEBIAN_FRONTEND=noninteractive
+    installed() {
+        [ "$(dpkg-query -W -f='${db:Status-Status}' -- "$1" 2> /dev/null)" = installed ]
+    }
+    prepare() { apt-get update; }
+    install_packages() { apt-get -y install -- "$@"; }
+else
+    log "no supported package manager (dnf, apt-get) in this image"
+    exit 0
+fi
+
+mapfile -t wanted < "$list"
+missing=()
+for package in "${wanted[@]}"; do
+    installed "$package" || missing+=("$package")
+done
+if [ "${#missing[@]}" = 0 ]; then
+    log "all ${#wanted[@]} packages are installed"
+    exit 0
+fi
+
+route=""
+for _ in $(seq 1 30); do
+    route="$(ip -4 route show default 2> /dev/null)"
+    [ -n "$route" ] && break
+    sleep 1
+done
+if [ -z "$route" ]; then
+    log "this VM has no network; not installing: ${missing[*]}"
+    exit 0
+fi
+
+log "installing: ${missing[*]}"
+prepare
+if install_packages "${missing[@]}"; then
+    log "installed"
+    exit 0
+fi
+
+log "installing them together failed; trying one by one"
+failed=()
+for package in "${missing[@]}"; do
+    installed "$package" || install_packages "$package" || failed+=("$package")
+done
+if [ "${#failed[@]}" != 0 ]; then
+    log "could not install: ${failed[*]}"
+    exit 1
+fi
+log "installed"

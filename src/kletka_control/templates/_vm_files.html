@@ -1,0 +1,33 @@
+<div id="vm-files" class="grid items-start gap-6 lg:grid-cols-2" data-live>
+  {% if let Some(reason) = vm.needs_running() %}
+  <section class="card lg:col-span-2"><p class="card-empty">{{ reason }}</p></section>
+  {% else %}
+  <section class="card">
+    <div class="card-head"><h2>Upload</h2></div>
+    <form class="card-body stack" data-upload>
+      <div>
+        <label for="upload-file">File</label>
+        <input id="upload-file" name="file" type="file" required class="file">
+      </div>
+      <div>
+        <label for="upload-path">Save as</label>
+        <input id="upload-path" name="path" required placeholder="/tmp/file.txt" autocomplete="off" spellcheck="false" class="field">
+      </div>
+      <label class="check"><input type="checkbox" name="sudo">Write as root</label>
+      <div class="transfer"><button type="submit" class="btn">Upload</button><span data-state role="status"></span></div>
+      <progress max="100" value="0" data-progress aria-label="Upload progress" hidden></progress>
+    </form>
+  </section>
+  <section class="card">
+    <div class="card-head"><h2>Download</h2></div>
+    <form class="card-body stack" data-download>
+      <div>
+        <label for="download-path">Path in the VM</label>
+        <input id="download-path" name="path" required placeholder="/var/log/syslog" autocomplete="off" spellcheck="false" class="field">
+      </div>
+      <label class="check"><input type="checkbox" name="sudo">Read as root</label>
+      <div class="transfer"><button type="submit" class="btn">Download</button><span data-state role="status"></span></div>
+    </form>
+  </section>
+  {% endif %}
+</div>

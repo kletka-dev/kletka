@@ -1,0 +1,5 @@
+<div class="mini-meters">
+  {% for m in ns.meters %}
+  <span class="meter-{{ m.level }}" title="{{ m.label }}: {{ m.used }} of {{ m.max }}"><small>{{ m.label }}</small><progress max="100" value="{{ m.percent }}" aria-label="{{ m.label }}: {{ m.used }} of {{ m.max }}"></progress></span>
+  {% endfor %}
+</div>

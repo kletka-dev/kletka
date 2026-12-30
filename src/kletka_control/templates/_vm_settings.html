@@ -1,0 +1,64 @@
+<section id="vm-settings" class="card" data-live>
+  <div class="setting">
+    <div>
+      <h2>Size</h2>
+      <p>{{ vm.vcpu }} vCPU, {{ vm.memory }} memory, {% if vm.disk == "Image default" %}default disk{% else %}{{ vm.disk }} disk{% endif %}</p>
+    </div>
+    {{ ui::open_button("resize-vm", "Resize", vm.needs_stop()) }}
+  </div>
+  <div class="setting">
+    <div>
+      <h2>Base image</h2>
+      <p>{{ vm.image }}</p>
+    </div>
+    {{ ui::open_button("rebase-vm", "Rebase", vm.needs_stop()) }}
+  </div>
+  <div class="setting">
+    <div>
+      <h2>Stop when idle</h2>
+      <p>{{ vm.idle }}</p>
+    </div>
+    <button type="button" class="btn" data-modal="idle-vm">Change</button>
+  </div>
+  <div class="setting">
+    <div>
+      <h2>Destroy</h2>
+      <p>Deletes the VM with its disk, snapshots and published ports.</p>
+    </div>
+    {% if let Some(reason) = vm.destroy_block() %}
+    <span class="blocked"><button type="button" class="btn" disabled>Destroy VM</button><small>{{ reason }}</small></span>
+    {% else %}
+    <form method="post" action="/vms/{{ vm.id }}/delete?from=detail" data-ajax
+      data-confirm="Destroy {{ vm.name }}?"
+      data-confirm-body="Deletes the VM with its disk, snapshots and published ports. This can't be undone."
+      data-confirm-label="Destroy VM">
+      <button type="submit" class="btn btn-danger">Destroy VM</button>
+    </form>
+    {% endif %}
+  </div>
+</section>
+
+<div id="vm-settings-modals" data-live>
+{% call ui::modal("resize-vm", "Resize {}"|format(vm.name), "/vms/{}/resize"|format(vm.id), "Resize") %}
+{{ ui::picker("resize-vcpu", "vcpu", "vCPU", resize.vcpu, "") }}
+{{ ui::picker("resize-memory", "memory_mib", "Memory", resize.memory, "MiB") }}
+{{ ui::picker("resize-disk", "disk_mib", "Disk", resize.disk, "MiB") }}
+<p class="hint">Disks can grow but not shrink.</p>
+{% endcall %}
+{% call ui::modal("rebase-vm", "Rebase {}"|format(vm.name), "/vms/{}/rebase"|format(vm.id), "Rebase and start") %}
+<div>
+  <label for="rebase-image">Image</label>
+  <select id="rebase-image" name="image" class="field">
+    {% for image in images %}<option value="{{ image.name }}"{% if image.selected %} selected{% endif %}>{{ image.name }}{% if image.selected %} (current, latest build){% endif %}</option>{% endfor %}
+  </select>
+</div>
+<p class="hint">Swaps the base image under the VM's disk and keeps the files you changed. The VM starts when it's done.</p>
+{% endcall %}
+{% call ui::modal("idle-vm", "Stop when idle", "/vms/{}/idle"|format(vm.id), "Save") %}
+<div>
+  <label for="idle-timeout">Stop after</label>
+  {{ ui::idle_select("idle-timeout", idle) }}
+  <p class="hint">Idle means no terminal, command, file transfer or forwarded connection.</p>
+</div>
+{% endcall %}
+</div>

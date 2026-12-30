@@ -1,0 +1,43 @@
+{% import "ui.html" as ui %}
+<header id="vm-head" class="page-head" data-live>
+  <div class="min-w-0">
+    <div class="title-line"><h1>{{ vm.name }}</h1>{{ ui::pill(vm.status) }}</div>
+    <p class="subtitle"><span>{{ vm.image }}</span><span>{{ vm.vcpu }} vCPU</span><span>{{ vm.memory }}</span></p>
+  </div>
+  <div class="actions">
+    {% if vm.can_start() %}
+    <form method="post" action="/vms/{{ vm.id }}/start" data-ajax><button type="submit" class="btn btn-primary">{{ ui::icon("start") }}Start</button></form>
+    {% else %}
+    {% if let Some(reason) = vm.terminal_block() %}
+    <button type="button" class="btn btn-primary" disabled title="{{ reason }}">{{ ui::icon("terminal") }}Terminal</button>
+    {% else %}
+    <a href="/vms/{{ vm.id }}/terminal" class="btn btn-primary">{{ ui::icon("terminal") }}Terminal</a>
+    {% endif %}
+    {% endif %}
+    {% if vm.can_stop() %}
+    <form method="post" action="/vms/{{ vm.id }}/stop" data-ajax><button type="submit" class="btn">{{ ui::icon("stop") }}Stop</button></form>
+    {% endif %}
+    {% let menu_from = "detail" %}{% include "_vm_menu.html" %}
+  </div>
+</header>
+
+{{ ui::tabs(Tab::ALL, tab.slug(), "/vms/{}"|format(vm.id)) }}
+
+{% match tab %}
+{% when Tab::Overview with { activity } %}
+{% include "_vm_overview.html" %}
+{% when Tab::Snapshots %}
+{% include "_vm_snapshots_tab.html" %}
+{% when Tab::Networking with { publications } %}
+{% include "_vm_networking.html" %}
+{% when Tab::Files %}
+{% include "_vm_files.html" %}
+{% when Tab::Secrets with (s) %}
+{% include "_vm_secrets.html" %}
+{% when Tab::Activity with (page) %}
+{% let page_url = "/vms/{}/activity"|format(vm.id) %}
+{% let show_vm = false %}
+{% include "_activity_page.html" %}
+{% when Tab::Settings with { resize, images, idle } %}
+{% include "_vm_settings.html" %}
+{% endmatch %}

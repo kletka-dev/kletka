@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::audit::{self, Event, RequestMeta};
 use crate::auth::UserContext;
 use crate::error::{ApiError, ApiResult};
+use crate::k8s::PodSecrets;
 use crate::state::AppState;
 use kletka_types::NamespaceRole;
 
@@ -41,6 +42,7 @@ pub struct VmRow {
     pub created_at: i64,
     pub idle_timeout_secs: Option<i64>,
     pub last_active_at: Option<i64>,
+    pub applied_secrets: Option<String>,
 }
 
 fn non_negative(value: i64) -> usize {
@@ -327,6 +329,12 @@ pub(crate) async fn create_vm_and_job(
         crate::idle::validate_timeout(timeout).map_err(ApiError::bad_request)?;
     }
 
+    let secrets = crate::secrets::resolve_own(&state.db, user_id, &req.secrets).await?;
+    let rendered = match secrets.is_empty() {
+        true => None,
+        false => Some(crate::secrets::render(state, &secrets).await?),
+    };
+
     let images = state.provisioner.pod_images(&spec.image).await?;
     let placement = crate::k8s::pod_name(&vm_id);
 
@@ -342,8 +350,9 @@ pub(crate) async fn create_vm_and_job(
     .await?;
     let insert = crate::db::query(
         "INSERT INTO vms (id, namespace_id, created_by, name, image, vcpu, memory_mib, disk_mib, \
-         nat, status, assigned_node, created_at, idle_timeout_secs, last_active_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
+         nat, status, assigned_node, created_at, idle_timeout_secs, last_active_at, \
+         applied_secrets)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)",
     )
     .bind(vm_id.to_string())
     .bind(namespace.to_string())
@@ -358,6 +367,11 @@ pub(crate) async fn create_vm_and_job(
     .bind(crate::db::now())
     .bind(req.idle_timeout_secs.map(|secs| secs as i64))
     .bind(crate::db::now())
+    .bind(
+        rendered
+            .as_ref()
+            .map(|rendered| rendered.fingerprint.clone()),
+    )
     .execute(&mut *tx)
     .await;
     if crate::db::is_unique_violation(&insert) {
@@ -367,6 +381,7 @@ pub(crate) async fn create_vm_and_job(
         )));
     }
     insert?;
+    crate::secrets::attach_tx(&mut tx, &vm_id.to_string(), &secrets).await?;
 
     let job_id = Uuid::new_v4();
     let spec_json = serde_json::to_string(&spec).expect("spec serializes");
@@ -395,8 +410,11 @@ pub(crate) async fn create_vm_and_job(
             user_id,
             &spec,
             &images,
-            wireguard_config,
-            ssh_keys.as_deref(),
+            PodSecrets {
+                wireguard_config,
+                ssh_keys: ssh_keys.as_deref(),
+                secrets: rendered.as_ref().map(|rendered| &rendered.contents),
+            },
         )
         .await
     {
@@ -422,6 +440,7 @@ pub(crate) async fn create_vm_and_job(
                 "nat": spec.nat,
                 "wireguard": wireguard_config.is_some(),
                 "ssh_keys": req.ssh_keys.len(),
+                "secrets": secrets.len(),
             })),
     )
     .await;
@@ -531,6 +550,7 @@ pub(crate) async fn start_vm(
     }
     let vm_id = vm.uuid()?;
     let spec = vm.spec();
+    state.provisioner.wait_disk_free(&vm_id).await?;
     crate::quota::claim_start(
         &state.db,
         &vm.namespace_uuid()?,
@@ -540,19 +560,26 @@ pub(crate) async fn start_vm(
         spec.disk_mib,
     )
     .await?;
-    if let Err(err) = state
-        .provisioner
-        .start_vm(&vm_id, &vm.label_owner()?, &spec)
-        .await
-    {
-        let _ = crate::db::query(
-            "UPDATE vms SET status = 'failed' WHERE id = ? AND status = 'pending'",
-        )
-        .bind(vm_id.to_string())
-        .execute(&state.db)
-        .await;
-        return Err(err);
-    }
+    let label_owner = vm.label_owner()?;
+    let started = async {
+        let secrets = crate::secrets::render_for_start(state, &vm).await?;
+        state
+            .provisioner
+            .start_vm(&vm_id, &label_owner, &spec, secrets.as_ref())
+            .await
+    };
+    let pod = match started.await {
+        Ok(pod) => pod,
+        Err(err) => {
+            let _ = crate::db::query(
+                "UPDATE vms SET status = 'failed' WHERE id = ? AND status = 'pending'",
+            )
+            .bind(vm_id.to_string())
+            .execute(&state.db)
+            .await;
+            return Err(err);
+        }
+    };
     crate::db::query("UPDATE vms SET last_active_at = ? WHERE id = ?")
         .bind(crate::db::now())
         .bind(vm_id.to_string())
@@ -572,7 +599,7 @@ pub(crate) async fn start_vm(
             .await?;
         }
         Some("stopped") => {
-            if let Err(err) = state.provisioner.delete_pod(&vm_id).await {
+            if let Err(err) = state.provisioner.delete_pod_uid(&vm_id, &pod).await {
                 tracing::warn!(vm = %vm.id, %err, "could not reap the pod of a cancelled start");
             }
         }
@@ -902,6 +929,7 @@ pub async fn rebase(
     };
 
     state.provisioner.validate_rebase(&vm_id, &image).await?;
+    state.provisioner.wait_disk_free(&vm_id).await?;
     let reserved = crate::db::query(
         "UPDATE vms SET image = ?, status = 'rebasing', desired_state = 'running' \
          WHERE id = ? AND status IN ('stopped', 'failed')",
@@ -916,11 +944,15 @@ pub async fn rebase(
         ));
     }
 
-    if let Err(err) = state
-        .provisioner
-        .rebase(&vm_id, &vm.label_owner()?, &spec)
-        .await
-    {
+    let label_owner = vm.label_owner()?;
+    let rebased = async {
+        let secrets = crate::secrets::render_for_start(&state, &vm).await?;
+        state
+            .provisioner
+            .rebase(&vm_id, &label_owner, &spec, secrets.as_ref())
+            .await
+    };
+    if let Err(err) = rebased.await {
         let _ = crate::db::query("UPDATE vms SET image = ?, status = 'failed' WHERE id = ?")
             .bind(&vm.image)
             .bind(vm_id.to_string())
@@ -971,9 +1003,11 @@ mod tests {
             wireguard_config: Some("PrivateKey = private".to_string()),
             idle_timeout_secs: None,
             ssh_keys: vec![],
+            secrets: vec!["prod-env".to_string()],
         };
         let spec = vm_spec_from_create(&req, &Uuid::new_v4());
         let serialized = serde_json::to_string(&spec).unwrap();
         assert!(!serialized.contains("private"));
+        assert!(!serialized.contains("secret") && !serialized.contains("prod-env"));
     }
 }

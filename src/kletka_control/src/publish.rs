@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::request::Parts;
-use axum::http::{Method, header};
+use axum::http::header;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
@@ -142,20 +142,6 @@ impl PublishDomain {
         }
     }
 
-    pub fn is_forged_request(&self, parts: &Parts) -> bool {
-        let safe = matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS)
-            && !parts.headers.contains_key(header::UPGRADE);
-        if safe || parts.headers.contains_key(header::AUTHORIZATION) {
-            return false;
-        }
-        let text = |name: &str| parts.headers.get(name).and_then(|value| value.to_str().ok());
-        match text("sec-fetch-site") {
-            Some("same-origin" | "none") => false,
-            Some(_) => true,
-            None => text("origin")
-                .is_some_and(|origin| origin == "null" || self.covers_url(origin)),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -401,22 +387,5 @@ mod tests {
             ],
         );
         assert_eq!(domain().match_host(&twice), HostMatch::Unknown);
-    }
-
-    #[test]
-    fn forged_requests_are_recognized() {
-        let forged = |method: &str, headers: &[(&str, &str)]| {
-            domain().is_forged_request(&parts("/vms", method, headers))
-        };
-        let app = ("origin", "https://calm-fox.apps.example.com");
-        assert!(forged("POST", &[app]));
-        assert!(forged("POST", &[("origin", "null")]));
-        assert!(forged("POST", &[("sec-fetch-site", "same-site")]));
-        assert!(forged("GET", &[app, ("upgrade", "websocket")]));
-        assert!(!forged("GET", &[app]));
-        assert!(!forged("POST", &[]));
-        assert!(!forged("POST", &[("origin", "https://kletka.example.com")]));
-        assert!(!forged("POST", &[("sec-fetch-site", "same-origin"), ("origin", "null")]));
-        assert!(!forged("POST", &[app, ("authorization", "Bearer x")]));
     }
 }

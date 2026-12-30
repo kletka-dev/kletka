@@ -1,0 +1,10 @@
+<section class="card">
+  {% if page.rows.is_empty() %}
+  <p class="card-empty">No activity recorded.</p>
+  {% else %}
+  {{ ui::activity(page.rows, show_vm) }}
+  {% endif %}
+</section>
+{% if let Some(older) = page.older %}
+<p class="pager"><a href="{{ page_url }}?before={{ older }}" class="btn">Older</a></p>
+{% endif %}

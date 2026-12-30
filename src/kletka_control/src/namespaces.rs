@@ -513,7 +513,7 @@ pub async fn remove_member(
     ns: &NsAccess,
     actor: &Uuid,
     target: &Uuid,
-) -> ApiResult<Role> {
+) -> ApiResult<(Role, Vec<Uuid>)> {
     let current = role_of(db, &ns.id.to_string(), target)
         .await?
         .ok_or_else(|| ApiError::not_found("that user is not a member of this namespace"))?;
@@ -534,8 +534,9 @@ pub async fn remove_member(
         .bind(target.to_string())
         .execute(&mut *tx)
         .await?;
+    let detached = crate::secrets::detach_member_tx(&mut tx, &ns.id, target).await?;
     tx.commit().await?;
-    Ok(current)
+    Ok((current, detached))
 }
 
 pub async fn info(

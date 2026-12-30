@@ -1,8 +1,11 @@
 pub mod audit;
 pub mod auth;
 pub mod credentials;
+pub mod csrf;
 pub mod db;
 pub mod error;
+#[cfg(any(test, feature = "pg-tests"))]
+pub mod fake_cluster;
 pub mod idle;
 pub mod k8s;
 pub mod leader;
@@ -13,6 +16,7 @@ pub mod publish;
 pub mod quota;
 pub mod ratelimit;
 pub mod routes;
+pub mod secrets;
 pub mod state;
 #[cfg(test)]
 pub(crate) mod testing;
@@ -40,7 +44,8 @@ pub fn keep_alive(stream: &tokio::net::TcpStream) {
 }
 
 pub fn router(state: AppState) -> Router {
-    let app = control_router(state.clone());
+    let guard = axum::middleware::from_fn_with_state(state.clone(), csrf::guard);
+    let app = control_router(state.clone()).layer(guard);
     if state.publish.domain().is_none() {
         return app;
     }
@@ -61,18 +66,53 @@ fn control_router(state: AppState) -> Router {
             get(routes::web::register_page).post(routes::web::register_submit),
         )
         .route("/login/oauth/{provider}", get(routes::oauth::start))
-        .route("/login/oauth/{provider}/callback", get(routes::oauth::callback))
+        .route(
+            "/login/oauth/{provider}/callback",
+            get(routes::oauth::callback),
+        )
         .route("/logout", post(routes::web::logout))
         .route(
             "/vms",
-            get(routes::web::vms_page).post(routes::web::vms_create),
+            get(routes::web_vms::vms_page).post(routes::web_vms::vms_create),
         )
-        .route("/vms/table", get(routes::web::vms_table))
-        .route("/vms/{id}", get(routes::web::vm_detail))
-        .route("/vms/{id}/start", post(routes::web::vm_start))
-        .route("/vms/{id}/stop", post(routes::web::vm_stop))
-        .route("/vms/{id}/delete", post(routes::web::vm_delete))
-        .route("/vms/{id}/terminal", get(routes::web::vm_terminal))
+        .route("/vms/table", get(routes::web_vms::vms_table))
+        .route("/vms/{id}", get(routes::web_vms::vm_detail))
+        .route("/vms/{id}/{tab}", get(routes::web_vms::vm_tab))
+        .route("/vms/{id}/start", post(routes::web_vms::vm_start))
+        .route("/vms/{id}/stop", post(routes::web_vms::vm_stop))
+        .route("/vms/{id}/restart", post(routes::web_vms::vm_restart))
+        .route(
+            "/vms/{id}/secrets",
+            get(routes::web_vms::vm_secrets_tab).post(routes::web_vms::vm_secrets),
+        )
+        .route("/vms/{id}/clone", post(routes::web_vms::vm_clone))
+        .route("/vms/{id}/delete", post(routes::web_vms::vm_delete))
+        .route("/vms/{id}/resize", post(routes::web_vms::vm_resize))
+        .route("/vms/{id}/rebase", post(routes::web_vms::vm_rebase))
+        .route("/vms/{id}/idle", post(routes::web_vms::vm_idle))
+        .route("/vms/{id}/wireguard", post(routes::web_vms::vm_wireguard))
+        .route("/vms/{id}/publish", post(routes::web_vms::vm_publish))
+        .route(
+            "/vms/{id}/publish/{name}/delete",
+            post(routes::web_vms::vm_unpublish),
+        )
+        .route(
+            "/vms/{id}/snapshots/list",
+            get(routes::web_vms::vm_snapshots),
+        )
+        .route(
+            "/vms/{id}/snapshots/create",
+            post(routes::web_vms::vm_snapshot_create),
+        )
+        .route(
+            "/vms/{id}/snapshots/{name}/rollback",
+            post(routes::web_vms::vm_snapshot_rollback),
+        )
+        .route(
+            "/vms/{id}/snapshots/{name}/delete",
+            post(routes::web_vms::vm_snapshot_delete),
+        )
+        .route("/vms/{id}/terminal", get(routes::web_vms::vm_terminal))
         .route(
             "/namespaces",
             get(routes::web_namespaces::namespaces_list)
@@ -82,6 +122,10 @@ fn control_router(state: AppState) -> Router {
         .route(
             "/namespaces/{ns}",
             get(routes::web_namespaces::namespace_detail),
+        )
+        .route(
+            "/namespaces/{ns}/{tab}",
+            get(routes::web_namespaces::namespace_tab),
         )
         .route(
             "/namespaces/{ns}/rename",
@@ -107,7 +151,18 @@ fn control_router(state: AppState) -> Router {
             "/namespaces/{ns}/members/{member}/remove",
             post(routes::web_namespaces::member_remove),
         )
+        .route(
+            "/secrets",
+            get(routes::web_secrets::page).post(routes::web_secrets::create),
+        )
+        .route("/secrets/table", get(routes::web_secrets::table))
+        .route("/secrets/{id}", post(routes::web_secrets::update))
+        .route("/secrets/{id}/delete", post(routes::web_secrets::delete))
         .route("/admin", get(routes::web_namespaces::admin_index))
+        .route(
+            "/admin/namespaces",
+            get(routes::web_namespaces::admin_namespaces),
+        )
         .route(
             "/admin/users/{id}",
             post(routes::web_namespaces::admin_user_update),
@@ -136,7 +191,21 @@ fn control_router(state: AppState) -> Router {
         .route("/v1/vms/{id}/rebase", post(routes::vms::rebase))
         .route("/v1/vms/{id}/resize", post(routes::vms::resize))
         .route("/v1/vms/{id}/wireguard", put(routes::vms::set_wireguard))
-        .route("/vms/{id}/clone", post(routes::web::vm_clone))
+        .route(
+            "/v1/vms/{id}/secrets",
+            get(routes::secrets::list_for_vm).put(routes::secrets::set_for_vm),
+        )
+        .route(
+            "/v1/secrets",
+            get(routes::secrets::list).post(routes::secrets::create),
+        )
+        .route(
+            "/v1/secrets/{key}",
+            get(routes::secrets::show)
+                .patch(routes::secrets::update)
+                .delete(routes::secrets::delete),
+        )
+        .route("/v1/secrets/{key}/reveal", post(routes::secrets::reveal))
         .route(
             "/v1/vms/{id}/snapshots",
             get(routes::snapshots::list).post(routes::snapshots::create),
@@ -160,10 +229,22 @@ fn control_router(state: AppState) -> Router {
         .route("/v1/vms/{id}/console", get(routes::relay::console))
         .route("/v1/vms/{id}/exec", get(routes::relay::exec))
         .route("/v1/vms/{id}/proxy", get(routes::relay::proxy))
-        .route("/v1/vms/{id}/file/push/start", post(routes::relay::file_push_start))
-        .route("/v1/vms/{id}/file/push/chunk", post(routes::relay::file_push_chunk))
-        .route("/v1/vms/{id}/file/push/finish", post(routes::relay::file_push_finish))
-        .route("/v1/vms/{id}/file/push/abort", post(routes::relay::file_push_abort))
+        .route(
+            "/v1/vms/{id}/file/push/start",
+            post(routes::relay::file_push_start),
+        )
+        .route(
+            "/v1/vms/{id}/file/push/chunk",
+            post(routes::relay::file_push_chunk),
+        )
+        .route(
+            "/v1/vms/{id}/file/push/finish",
+            post(routes::relay::file_push_finish),
+        )
+        .route(
+            "/v1/vms/{id}/file/push/abort",
+            post(routes::relay::file_push_abort),
+        )
         .route("/v1/vms/{id}/file/pull", get(routes::relay::file_pull))
         .route("/v1/images", get(routes::images::list))
         .route("/v1/audit", get(routes::audit::list))
@@ -247,6 +328,26 @@ async fn assets(axum::extract::Path(path): axum::extract::Path<String>) -> Respo
             "panel.js",
             "application/javascript",
             include_bytes!("../assets/panel.js"),
+        ),
+        (
+            "vm.js",
+            "application/javascript",
+            include_bytes!("../assets/vm.js"),
+        ),
+        (
+            "secrets.js",
+            "application/javascript",
+            include_bytes!("../assets/secrets.js"),
+        ),
+        (
+            "picker.js",
+            "application/javascript",
+            include_bytes!("../assets/picker.js"),
+        ),
+        (
+            "terminal.js",
+            "application/javascript",
+            include_bytes!("../assets/terminal.js"),
         ),
         (
             "xterm.min.js",

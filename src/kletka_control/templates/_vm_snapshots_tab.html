@@ -1,0 +1,39 @@
+<div id="snapshot-head" class="section-head" data-live>
+  <p class="text-sm text-dim">A VM keeps up to {{ kletka_types::MAX_SNAPSHOTS_PER_VM }} snapshots. After that, a new one replaces the oldest.</p>
+  {{ ui::open_button("create-snapshot", "Create snapshot", vm.needs_stop()) }}
+</div>
+<div id="snapshot-list" class="card list-card" data-live>
+  {% if vm.running() %}
+  <div hx-get="/vms/{{ vm.id }}/snapshots/list" hx-trigger="load" hx-target="this" hx-swap="innerHTML" data-loads><p class="card-empty is-loading">Loading snapshots</p></div>
+  {% else if vm.can_start() %}
+  <div data-loads>
+    <div class="card-empty">
+      <button type="button" class="btn" hx-get="/vms/{{ vm.id }}/snapshots/list" hx-target="closest [data-loads]" hx-swap="innerHTML" data-lock>Load snapshots</button>
+      <p>Reading a stopped VM's snapshots can take up to a minute.</p>
+    </div>
+  </div>
+  {% else if let Some(reason) = vm.needs_running() %}
+  <p class="card-empty">{{ reason }}</p>
+  {% endif %}
+</div>
+<div id="snapshot-create" data-live>
+{% if vm.needs_stop().is_none() %}
+<dialog id="create-snapshot" class="modal modal-sm" aria-labelledby="create-snapshot-title">
+  <form method="post" action="/vms/{{ vm.id }}/snapshots/create" data-ajax data-lock data-insert="#snapshot-rows" data-keep="{{ kletka_types::MAX_SNAPSHOTS_PER_VM }}">
+    <div class="modal-head"><h2 id="create-snapshot-title">Create snapshot</h2>{{ ui::close_button() }}</div>
+    <div class="modal-body">
+      <div>
+        <label for="snapshot-name">Name</label>
+        <input id="snapshot-name" name="name" required maxlength="32" autocomplete="off" spellcheck="false" aria-describedby="snapshot-name-hint" class="field">
+        <p class="hint" id="snapshot-name-hint">Lowercase letters, digits and dashes</p>
+      </div>
+    </div>
+    <p class="form-error" data-error role="alert" hidden></p>
+    <div class="modal-foot">
+      <button type="button" class="btn" data-close="reset">Cancel</button>
+      <button type="submit" class="btn btn-primary">Create snapshot</button>
+    </div>
+  </form>
+</dialog>
+{% endif %}
+</div>

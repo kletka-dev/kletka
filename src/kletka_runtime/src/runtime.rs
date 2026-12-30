@@ -15,6 +15,7 @@ use kletka::system::KletkaPaths;
 use kletka::vmm::firecracker::{FirecrackerVmm, Handle};
 use kletka::vmm::{CreateParameters, NetworkConfig};
 use kletka_types::VmSpec;
+use kletka_types::secrets::SecretContents;
 
 pub use crate::error::{RuntimeError, RuntimeResult};
 use serde_json::Value;
@@ -457,7 +458,7 @@ impl VmRuntime {
         params: VmSpec,
         hostname: Option<&str>,
     ) -> RuntimeResult<VmRecord> {
-        self.create_vm_with_wireguard(params, hostname, None, None)
+        self.create_vm_with_wireguard(params, hostname, None, None, None)
             .await
     }
 
@@ -467,6 +468,7 @@ impl VmRuntime {
         hostname: Option<&str>,
         wireguard_config: Option<&str>,
         authorized_keys: Option<&str>,
+        secrets: Option<&SecretContents>,
     ) -> RuntimeResult<VmRecord> {
         let mut name = params.name.trim().to_string();
 
@@ -530,6 +532,7 @@ impl VmRuntime {
                 hostname,
                 wireguard_config,
                 authorized_keys,
+                secrets,
             )
             .await
         {
@@ -552,6 +555,7 @@ impl VmRuntime {
         hostname: &str,
         wireguard_config: Option<&str>,
         authorized_keys: Option<&str>,
+        secrets: Option<&SecretContents>,
     ) -> RuntimeResult<VmRecord> {
         let instance_dir = self.paths.instance_dir(&record.id);
         std::fs::create_dir_all(&instance_dir)
@@ -563,17 +567,19 @@ impl VmRuntime {
             .map(str::parse::<std::net::Ipv4Addr>)
             .transpose()
             .map_err(|err| format!("vm '{}' has an invalid ssh address: {err}", record.name))?;
-        if ssh_addr.is_some() {
+        if ssh_addr.is_some() || secrets.is_some() {
             let dir = instance_dir.clone();
             let hostname = hostname.to_string();
             let wireguard = wireguard_config.map(str::to_string);
             let keys = authorized_keys.map(str::to_string);
+            let secrets = secrets.cloned();
             let seed = tokio::task::spawn_blocking(move || {
                 build_seed_image_with_wireguard(
                     &dir,
                     &hostname,
                     wireguard.as_deref(),
                     keys.as_deref(),
+                    secrets.as_ref(),
                 )
             })
             .await
@@ -766,7 +772,8 @@ impl VmRuntime {
     }
 
     pub async fn start_vm(&self, key: &str) -> RuntimeResult<Value> {
-        self.start_vm_with_wireguard(key, None, None, None).await
+        self.start_vm_with_wireguard(key, None, None, None, None)
+            .await
     }
 
     pub async fn start_vm_with_wireguard(
@@ -775,6 +782,7 @@ impl VmRuntime {
         hostname: Option<&str>,
         wireguard_config: Option<&str>,
         authorized_keys: Option<&str>,
+        secrets: Option<&SecretContents>,
     ) -> RuntimeResult<Value> {
         let (_guard, record) = self.locked_vm(key).await?;
 
@@ -823,7 +831,14 @@ impl VmRuntime {
 
         let hostname = hostname.unwrap_or(&record.name);
         let running = self
-            .launch(&record, params, hostname, wireguard_config, authorized_keys)
+            .launch(
+                &record,
+                params,
+                hostname,
+                wireguard_config,
+                authorized_keys,
+                secrets,
+            )
             .await?;
         tracing::info!(id = %record.id, name = %record.name, "vm started");
         to_json(running)
@@ -1056,6 +1071,7 @@ fn build_seed_image_with_wireguard(
     hostname: &str,
     wireguard_config: Option<&str>,
     authorized_keys: Option<&str>,
+    secrets: Option<&SecretContents>,
 ) -> Result<PathBuf, String> {
     let hostname = sanitize_hostname(hostname);
     let key_path = instance_dir.join("ssh_key");
@@ -1111,6 +1127,12 @@ fn build_seed_image_with_wireguard(
     permissions.set_mode(0o600);
     std::fs::set_permissions(path, permissions)
         .map_err(|err| format!("cannot protect WireGuard config: {err}"))?;
+    if let Some(secrets) = secrets
+        && let Err(err) = crate::secrets::write_seed(&seed_dir, secrets)
+    {
+        tracing::error!(%err, "starting the vm without its secrets");
+        let _ = std::fs::remove_dir_all(seed_dir.join("secrets"));
+    }
 
     pack_dir_into_ext4(&seed_dir, &seed_ext4, "kletka-seed")?;
 
@@ -1722,11 +1744,12 @@ mod tests {
         std::fs::create_dir_all(&instance).unwrap();
 
         let config = "[Interface]\nPrivateKey = private\n";
-        let img = build_seed_image_with_wireguard(&instance, "My VM!", Some(config), None).unwrap();
+        let img =
+            build_seed_image_with_wireguard(&instance, "My VM!", Some(config), None, None).unwrap();
         assert_eq!(seed_file(&img, "hostname"), "my-vm\n");
         assert!(seed_file(&img, "authorized_keys").contains("ssh-ed25519"));
         assert_eq!(seed_file(&img, "wireguard.conf"), config);
-        let img = build_seed_image_with_wireguard(&instance, "My VM!", None, None).unwrap();
+        let img = build_seed_image_with_wireguard(&instance, "My VM!", None, None, None).unwrap();
         assert_eq!(seed_file(&img, "wireguard.conf"), "");
     }
 
@@ -1738,8 +1761,8 @@ mod tests {
         std::fs::create_dir_all(&instance).unwrap();
 
         let user_key = "ssh-ed25519 AAAAC3NzaC1lZDI1IE5leGFtcGxl me@laptop";
-        let img =
-            build_seed_image_with_wireguard(&instance, "My VM!", None, Some(user_key)).unwrap();
+        let img = build_seed_image_with_wireguard(&instance, "My VM!", None, Some(user_key), None)
+            .unwrap();
         let keys = seed_file(&img, "authorized_keys");
         assert!(keys.contains("ssh-ed25519"), "vm key dropped: {keys}");
         assert!(keys.contains(user_key), "user key dropped: {keys}");
@@ -1749,8 +1772,48 @@ mod tests {
         );
         assert_eq!(keys.lines().count(), 2, "{keys}");
 
-        let img = build_seed_image_with_wireguard(&instance, "My VM!", None, Some("  ")).unwrap();
+        let img =
+            build_seed_image_with_wireguard(&instance, "My VM!", None, Some("  "), None).unwrap();
         assert_eq!(seed_file(&img, "authorized_keys").lines().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn seed_image_carries_the_largest_bundle() {
+        use kletka_types::secrets::{
+            MAX_SECRET_BUNDLE_BYTES, MAX_SECRET_FILES, MAX_SECRETS_PER_VM, SecretFile,
+            SecretFileOwner, encode_secret_content,
+        };
+
+        let dir = TempDir::new("runtime-seed-secrets");
+        let _runtime = test_runtime(&dir).await;
+        let instance = dir.path().join("instance");
+        std::fs::create_dir_all(&instance).unwrap();
+
+        let files = MAX_SECRETS_PER_VM * MAX_SECRET_FILES;
+        let content = "x".repeat(MAX_SECRET_BUNDLE_BYTES / files);
+        let mut bundle = SecretContents::default();
+        bundle.env.insert("TOKEN".into(), "a \"b\"".into());
+        for n in 0..files {
+            bundle.files.insert(
+                format!("/etc/{n:03}"),
+                SecretFile {
+                    content_base64: encode_secret_content(content.as_bytes()),
+                    mode: "0600".into(),
+                    owner: SecretFileOwner::Root,
+                },
+            );
+        }
+        let img = build_seed_image_with_wireguard(&instance, "vm", None, None, Some(&bundle));
+        let img = img.unwrap();
+        assert_eq!(seed_file(&img, "secrets/env"), "TOKEN=\"a \\\"b\\\"\"\n");
+        assert_eq!(
+            seed_file(&img, "secrets/files.list").lines().last(),
+            Some(format!("{0}\t0600\troot\t/etc/{0}", files - 1).as_str())
+        );
+        assert_eq!(
+            seed_file(&img, &format!("secrets/files/{}", files - 1)),
+            content
+        );
     }
 
     async fn vm_with_disk(

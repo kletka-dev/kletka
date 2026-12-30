@@ -1,0 +1,20 @@
+<details data-menu>
+  <summary class="icon-btn" title="More actions" aria-label="More actions for {{ vm.name }}">{{ ui::icon("more") }}</summary>
+  <div class="menu" data-menu-panel>
+    {% if let Some(reason) = vm.clone_block() %}
+    {{ ui::menu_blocked("Clone", reason) }}
+    {% else %}
+    <button type="button" class="menu-item" data-modal="clone-vm" data-modal-action="/vms/{{ vm.id }}/clone" data-set-vm="{{ vm.name }}">Clone</button>
+    {% endif %}
+    {% if let Some(reason) = vm.destroy_block() %}
+    {{ ui::menu_blocked("Destroy", reason) }}
+    {% else %}
+    <form method="post" action="/vms/{{ vm.id }}/delete{% if menu_from == "detail" %}?from=detail{% endif %}" data-ajax
+      data-confirm="Destroy {{ vm.name }}?"
+      data-confirm-body="Deletes the VM with its disk, snapshots and published ports. This can't be undone."
+      data-confirm-label="Destroy VM">
+      <button type="submit" class="menu-item is-danger">Destroy</button>
+    </form>
+    {% endif %}
+  </div>
+</details>

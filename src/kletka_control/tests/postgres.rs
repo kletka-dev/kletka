@@ -624,3 +624,105 @@ async fn publications_are_idempotent_and_cascade_over_postgres() {
         .unwrap();
     assert_eq!(left, 0);
 }
+
+#[tokio::test]
+async fn secrets_attach_update_and_cascade_over_postgres() {
+    let pg = setup().await;
+    if pg.url.is_empty() {
+        return;
+    }
+    let pool = db::connect(&pg.url).await.unwrap();
+    let cluster = kletka_control::fake_cluster::FakeCluster::default();
+    let (mut state, _) = state(pool);
+    state.provisioner = Arc::new(cluster.provisioner());
+    let app = router(state.clone());
+    let (token, user_id) = signup(&app, &format!("pg-secret-{}@example.com", pg.suffix)).await;
+    let send = |method: &'static str, uri: String, body: serde_json::Value| {
+        let request = json_req(method, &uri, Some(&token), body);
+        let app = app.clone();
+        async move {
+            let (status, body) = call(app, request).await;
+            assert!(status.is_success(), "{method} {uri}: {status} {body}");
+            body
+        }
+    };
+
+    for name in ["one", "two"] {
+        let body = serde_json::json!({ "name": name, "env": { "SHARED": name } });
+        send("POST", "/v1/secrets".into(), body).await;
+    }
+    let duplicate = json_req(
+        "POST",
+        "/v1/secrets",
+        Some(&token),
+        serde_json::json!({ "name": "one" }),
+    );
+    assert_eq!(call(app.clone(), duplicate).await.0, StatusCode::CONFLICT);
+
+    let body = serde_json::json!({ "name": "web", "secrets": ["two", "one"] });
+    let created = send("POST", "/v1/vms".into(), body).await;
+    let vm = created["vm"]["id"].as_str().unwrap().to_string();
+    let body = serde_json::json!({ "name": "first", "env": { "SHARED": "1", "NEW": "x" } });
+    let updated = send("PATCH", "/v1/secrets/one".into(), body).await;
+    assert_eq!(updated["env"], serde_json::json!(["NEW", "SHARED"]));
+    assert_eq!(updated["vms"][0]["name"], "web");
+
+    let uri = format!("/v1/vms/{vm}/secrets");
+    let shown = send("GET", uri.clone(), serde_json::json!({})).await;
+    assert_eq!(shown["secrets"][0]["name"], "two");
+    assert_eq!(shown["secrets"][1]["name"], "first");
+    assert_eq!(shown["restart_required"], true);
+
+    db::query("UPDATE vms SET status = 'stopped' WHERE id = ?")
+        .bind(vm.clone())
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let start = format!("/v1/vms/{vm}/start");
+    send("POST", start, serde_json::json!({})).await;
+    let shown = send("GET", uri.clone(), serde_json::json!({})).await;
+    assert_eq!(shown["restart_required"], false);
+
+    db::query("UPDATE vms SET status = 'stopped' WHERE id = ?")
+        .bind(vm.clone())
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let body = serde_json::json!({ "name": "copy" });
+    let clone = send("POST", format!("/v1/vms/{vm}/clone"), body).await;
+    let clone = clone["id"].as_str().unwrap().to_string();
+    let copied = send(
+        "GET",
+        format!("/v1/vms/{clone}/secrets"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(copied["secrets"], shown["secrets"]);
+
+    send("DELETE", "/v1/secrets/two".into(), serde_json::json!({})).await;
+    let left = send("GET", uri, serde_json::json!({})).await;
+    assert_eq!(left["secrets"].as_array().unwrap().len(), 1);
+
+    for vm in [vm, clone] {
+        send("DELETE", format!("/v1/vms/{vm}"), serde_json::json!({})).await;
+    }
+    let (rows,): (i64,) = db::query_as("SELECT COUNT(*) FROM vm_secrets")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+    assert_eq!(cluster.names("account-secret").len(), 1);
+
+    let mut delete = json_req(
+        "DELETE",
+        &format!("/v1/users/{user_id}"),
+        None,
+        serde_json::json!({}),
+    );
+    delete
+        .headers_mut()
+        .insert("x-admin-token", "test-admin".parse().unwrap());
+    let (status, body) = call(app, delete).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(cluster.names("account-secret").is_empty());
+}

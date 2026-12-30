@@ -97,28 +97,15 @@ pub async fn dispatch(State(front): State<Front>, request: Request) -> Response 
             .await
             .unwrap_or_else(IntoResponse::into_response),
         HostMatch::Unknown => NOT_FOUND.into_response(),
-        HostMatch::Control if domain.is_forged_request(&parts) => (
-            StatusCode::FORBIDDEN,
-            "cross-site requests to the control plane are not allowed\n",
-        )
-            .into_response(),
         HostMatch::Control => control(app, Request::from_parts(parts, body)).await,
     }
 }
 
 async fn control(app: Router, request: Request) -> Response {
-    let mut response = match app.oneshot(request).await {
+    match app.oneshot(request).await {
         Ok(response) => response,
         Err(never) => match never {},
-    };
-    let headers = response.headers_mut();
-    headers
-        .entry(header::X_FRAME_OPTIONS)
-        .or_insert(HeaderValue::from_static("SAMEORIGIN"));
-    headers
-        .entry(header::CONTENT_SECURITY_POLICY)
-        .or_insert(HeaderValue::from_static("frame-ancestors 'self'"));
-    response
+    }
 }
 
 async fn forward(

@@ -56,7 +56,11 @@ RUN mkdir -p /etc/systemd/system/multi-user.target.wants \
               /etc/systemd/system/multi-user.target.wants/kletka-volumes.service \
     && ln -sf /usr/lib/systemd/system/kletka-checkpoints.service \
               /etc/systemd/system/multi-user.target.wants/kletka-checkpoints.service \
-    && printf 'enable kletka-seed.service\nenable kletka-wireguard.service\nenable kletka-volumes.service\nenable kletka-checkpoints.service\n' \
+    && ln -sf /usr/lib/systemd/system/kletka-secrets.service \
+              /etc/systemd/system/multi-user.target.wants/kletka-secrets.service \
+    && ln -sf /usr/lib/systemd/system/kletka-packages.service \
+              /etc/systemd/system/multi-user.target.wants/kletka-packages.service \
+    && printf 'enable kletka-seed.service\nenable kletka-wireguard.service\nenable kletka-volumes.service\nenable kletka-checkpoints.service\nenable kletka-secrets.service\nenable kletka-packages.service\n' \
               > /usr/lib/systemd/system-preset/50-kletka.preset
 
 RUN ln -sf /dev/null /etc/systemd/system/systemd-firstboot.service
@@ -64,6 +68,7 @@ RUN ln -sf /dev/null /etc/systemd/system/systemd-firstboot.service
 RUN mkdir -p /rw /rw/home /rw/usrlocal /.kletka/checkpoints \
     && chmod 0755 /usr/local/sbin/kletka-seed /usr/local/sbin/kletka-wireguard \
                   /usr/local/sbin/kletka-volumes \
+                  /usr/local/sbin/kletka-secrets /usr/local/sbin/kletka-packages \
                   /usr/local/sbin/kletka-checkpoints /usr/local/sbin/kletka-overlay-init
 
 ENV container=docker

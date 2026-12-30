@@ -1,190 +1,151 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-{% let page_title = ns.name %}
-{% include "_head.html" %}
-<script src="/assets/htmx.min.js"></script>
-</head>
-<body class="min-h-screen bg-[#05080a] font-mono text-slate-200 antialiased">
-{% let active = "namespaces" %}
-{% include "_nav.html" %}
-<main class="mx-auto max-w-[1400px] space-y-6 px-4 py-10 sm:px-10">
-  {% if let Some(error) = error %}
-  <div class="rounded-lg border border-[#7f2b2f] bg-[#150a0c] px-4 py-3 text-sm text-[#ff8a8d]">{{ error }}</div>
-  {% endif %}
-  {% if let Some(notice) = notice %}
-  <div class="rounded-lg border border-[#1f5c45] bg-[#0a1410] px-4 py-3 text-sm text-[#4ade80]">{{ notice }}</div>
-  {% endif %}
+{% extends "base.html" %}
+{% block title %}{{ ns.name }}{% endblock %}
+{% block content %}
+<a href="/namespaces" class="back">{{ ui::icon("back") }}Namespaces</a>
+<header class="page-head">
+  <div class="min-w-0">
+    <div class="title-line"><h1>{{ ns.name }}</h1>{% if ns.personal %}<span class="tag">personal</span>{% endif %}<span class="tag">{{ ns.role }}</span></div>
+    <p class="subtitle"><span>Created {{ ui::time(ns.created) }}</span></p>
+  </div>
+  <form method="post" action="/ns/switch"><button type="submit" name="namespace" value="{{ ns.id }}" class="btn btn-primary">{{ ui::icon("vm") }}Open VMs</button></form>
+</header>
+<div class="meters">{{ ui::meters(ns.meters) }}</div>
+{{ ui::tabs(tabs, tab.slug(), "/namespaces/{}"|format(ns.id)) }}
 
-  <section class="rounded-xl border border-[#1c2429] bg-[#0b0f12] p-5">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div class="flex items-center gap-2">
-        <a href="/namespaces" class="underline text-sm">← Namespaces</a>
-        <h1 class="font-bold text-lg">{{ ns.name }}</h1>
-        {% if ns.personal %}<span class="rounded-full border border-[#1c2429] bg-[#141c23] px-2.5 py-1 text-xs text-slate-300">personal</span>{% endif %}
-        <span class="rounded-full border border-[#1c2429] bg-[#141c23] px-2.5 py-1 text-xs text-slate-300">{{ ns.role }}</span>
-      </div>
-      <form method="post" action="/ns/switch">
-        <input type="hidden" name="namespace" value="{{ ns.id }}">
-        <button class="btn btn-danger" type="submit">Open VMs</button>
-      </form>
-    </div>
-    <dl class="grid grid-cols-2 md:grid-cols-4 gap-2 text-sm mt-4">
-      <div><dt class="text-xs text-slate-400">VMs</dt><dd>{{ usage.vms }} / {{ quotas.max_vms }}</dd></div>
-      <div><dt class="text-xs text-slate-400">vCPU (running)</dt><dd>{{ usage.vcpu }} / {{ quotas.max_vcpu }}</dd></div>
-      <div><dt class="text-xs text-slate-400">Memory (running)</dt><dd>{{ usage.mem_mib }} / {{ quotas.max_mem_mib }} MiB</dd></div>
-      <div><dt class="text-xs text-slate-400">Disk (running)</dt><dd>{{ usage.disk_mib }} / {{ quotas.max_disk_mib }} MiB</dd></div>
-      <div><dt class="text-xs text-slate-400">Created</dt><dd>{{ ns.created }}</dd></div>
-    </dl>
-  </section>
-
-  <section class="rounded-xl border border-[#1c2429] bg-[#0b0f12] p-5">
-    <h2 class="font-semibold mb-3">Members</h2>
-    <table class="w-full text-sm">
-      <thead>
-        <tr class="border-b border-[#1c2429] text-left text-xs uppercase tracking-wider text-slate-500">
-          <th class="py-1 pr-2">Email</th>
-          <th class="py-1 pr-2">Role</th>
-          <th class="py-1 pr-2">Added</th>
-          <th class="py-1">Actions</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for m in members %}
-        <tr class="border-b border-[#1c2429] text-slate-300 last:border-0">
-          <td class="py-1 pr-2">{{ m.email }}{% if m.is_self %} <span class="text-slate-400">(you)</span>{% endif %}</td>
-          <td class="py-1 pr-2">
-            {% if m.can_edit %}
-            <form method="post" action="/namespaces/{{ ns.id }}/members/{{ m.user_id }}/role" class="inline">
-              <select name="role" class="field w-auto py-1 text-xs" onchange="this.form.submit()">
-                {% for r in grantable %}
-                <option value="{{ r }}"{% if r == &m.role %} selected{% endif %}>{{ r }}</option>
-                {% endfor %}
-              </select>
-              <noscript><button class="underline" type="submit">Set</button></noscript>
-            </form>
-            {% else %}{{ m.role }}{% endif %}
-          </td>
-          <td class="py-1 pr-2 text-slate-400">{{ m.added }}</td>
-          <td class="py-1 whitespace-nowrap">
-            {% if m.can_remove %}
-            <form class="inline" method="post" action="/namespaces/{{ ns.id }}/members/{{ m.user_id }}/remove" onsubmit="return confirm('{% if m.is_self %}Leave {{ ns.name }}{% else %}Remove {{ m.email }} from {{ ns.name }}{% endif %}?')">
-              <button class="underline text-[#ff6b6e]" type="submit">{% if m.is_self %}Leave{% else %}Remove{% endif %}</button>
-            </form>
-            {% endif %}
-          </td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
-    {% if can_manage && !ns.personal %}
-    <form method="post" action="/namespaces/{{ ns.id }}/members" class="flex flex-wrap gap-2 items-end mt-4">
-      <div>
-        <label class="mb-1 block text-xs text-slate-400" for="member-email">Add member by email</label>
-        <input id="member-email" name="email" type="email" required class="field w-64" placeholder="teammate@example.com">
-      </div>
-      <div>
-        <label class="mb-1 block text-xs text-slate-400" for="member-role">Role</label>
-        <select id="member-role" name="role" class="field w-auto">
-          {% for r in grantable %}<option value="{{ r }}">{{ r }}</option>{% endfor %}
-        </select>
-      </div>
-      <button type="submit" class="btn btn-danger">Add</button>
-    </form>
-    {% endif %}
+{% match tab %}
+{% when NsTab::Members with { members, grantable } %}
+<section class="card list-card">
+  <div class="card-head">
+    <h2>{{ self::count(&members.len(), "member") }}</h2>
     {% if ns.personal %}
-    <p class="mt-2 text-xs text-slate-400">Personal namespaces can't be shared. Create a namespace to work with others.</p>
+    <span class="text-xs text-muted">Personal namespaces can't be shared</span>
+    {% else if can_manage %}
+    <button type="button" class="btn" data-modal="add-member">Add member</button>
     {% endif %}
-    <details class="mt-4 text-xs text-slate-400">
-      <summary class="cursor-pointer">What can each role do?</summary>
-      <ul class="list-disc ml-5 mt-1 space-y-0.5">
-        <li><b>member</b>: manage VMs</li>
-        <li><b>admin</b>: manage namespace user access</li>
-        <li><b>owner</b>: manage namespace</li>
-      </ul>
-    </details>
-  </section>
-
-  {% if is_platform_admin %}
-  <section class="rounded-xl border border-[#1c2429] bg-[#0b0f12] p-5">
-    <h2 class="mb-1 font-semibold">Quota <span class="text-xs font-normal text-slate-400">platform admin</span></h2>
-    <p class="mb-3 text-xs text-slate-400">{% if ns.personal %}Personal namespaces use their owner's account quota.{% else %}Reset restores the configured defaults for new namespaces.{% endif %}</p>
-    <form method="post" action="/namespaces/{{ ns.id }}/quota" class="flex flex-wrap gap-2 items-end">
-      <div>
-        <label class="mb-1 block text-xs text-slate-400">Max VMs</label>
-        <input name="max_vms" value="{{ quotas.max_vms }}" inputmode="numeric" class="field w-20">
-      </div>
-      <div>
-        <label class="mb-1 block text-xs text-slate-400">Max vCPU</label>
-        <input name="max_vcpu" value="{{ quotas.max_vcpu }}" inputmode="numeric" class="field w-20">
-      </div>
-      <div>
-        <label class="mb-1 block text-xs text-slate-400">Max memory MiB</label>
-        <input name="max_mem_mib" value="{{ quotas.max_mem_mib }}" inputmode="numeric" class="field w-28">
-      </div>
-      <div>
-        <label class="mb-1 block text-xs text-slate-400">Max disk MiB</label>
-        <input name="max_disk_mib" value="{{ quotas.max_disk_mib }}" inputmode="numeric" class="field w-28">
-      </div>
-      <button type="submit" class="btn btn-danger">Save quota</button>
-      <button type="submit" name="reset" value="1" class="btn btn-ghost">Reset to defaults</button>
-    </form>
-  </section>
+  </div>
+  <table class="table table-stack">
+    <thead><tr><th>Email</th><th>Role</th><th>Added</th><th><span class="sr-only">Actions</span></th></tr></thead>
+    <tbody>
+      {% for m in members %}
+      <tr>
+        <td><span class="break">{{ m.email }}</span>{% if m.is_self %} <span class="tag">you</span>{% endif %}</td>
+        <td data-label="Role">{{ m.role }}</td>
+        <td data-label="Added">{{ ui::time(m.added) }}</td>
+        <td>
+          {% if m.can_edit || m.can_remove %}
+          <div class="actions">
+            <details data-menu>
+              <summary class="icon-btn" title="More actions" aria-label="More actions for {{ m.email }}">{{ ui::icon("more") }}</summary>
+              <div class="menu" data-menu-panel>
+                {% if m.last_owner %}
+                {% if m.can_edit %}{{ ui::menu_blocked("Change role", "Make someone else an owner first") }}{% endif %}
+                {% if m.is_self %}{{ ui::menu_blocked("Leave", "Make someone else an owner first") }}{% else %}{{ ui::menu_blocked("Remove", "Make someone else an owner first") }}{% endif %}
+                {% else %}
+                {% if m.can_edit %}
+                <button type="button" class="menu-item" data-modal="member-role" data-modal-action="/namespaces/{{ ns.id }}/members/{{ m.user_id }}/role" data-set-role="{{ m.role }}" data-set-email="{{ m.email }}">Change role</button>
+                {% endif %}
+                <form method="post" action="/namespaces/{{ ns.id }}/members/{{ m.user_id }}/remove" data-ajax
+                  {% if m.is_self %}
+                  data-confirm="Leave {{ ns.name }}?"
+                  data-confirm-body="You lose access to its VMs. An admin has to add you again."
+                  data-confirm-label="Leave"
+                  {% else %}
+                  data-confirm="Remove {{ m.email }}?"
+                  data-confirm-body="They lose access to the VMs in {{ ns.name }}. VMs they created stay."
+                  data-confirm-label="Remove member"
+                  {% endif %}>
+                  <button type="submit" class="menu-item is-danger">{% if m.is_self %}Leave{% else %}Remove{% endif %}</button>
+                </form>
+                {% endif %}
+              </div>
+            </details>
+          </div>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% when NsTab::Activity with (page) %}
+{% let page_url = "/namespaces/{}/activity"|format(ns.id) %}
+{% let show_vm = true %}
+{% include "_activity_page.html" %}
+{% when NsTab::Settings with { default_quota } %}
+<section class="card">
+  <div class="setting">
+    <div><h2>Name</h2><p>{{ ns.name }}</p></div>
+    <button type="button" class="btn" data-modal="rename-namespace">Rename</button>
+  </div>
+  {% if nav.platform_admin %}
+  <div class="setting">
+    <div><h2>Quota</h2><p>{{ self::quota_text(&ns.quotas) }}</p></div>
+    <div class="actions">
+      <form method="post" action="/namespaces/{{ ns.id }}/quota" data-ajax
+        data-confirm="Reset the quota?"
+        data-confirm-body="Goes back to the default: {{ default_quota }}."
+        data-confirm-label="Reset quota">
+        <button type="submit" name="reset" value="1" class="btn">Reset</button>
+      </form>
+      <button type="button" class="btn" data-modal="edit-quota">Change</button>
+    </div>
+  </div>
   {% endif %}
-
-  {% if can_manage %}
-  <section class="rounded-xl border border-[#1c2429] bg-[#0b0f12] p-5">
-    <h2 class="font-semibold mb-3">Recent activity</h2>
-    {% if activity.is_empty() %}
-    <p class="text-sm text-slate-400">Nothing recorded yet.</p>
+  {% if !ns.personal %}
+  <div class="setting">
+    <div><h2>Delete</h2><p>Removes the namespace and everyone's access to it.</p></div>
+    {% if ns.vms > 0 %}
+    <span class="blocked"><button type="button" class="btn" disabled>Delete namespace</button><small>Destroy its {{ self::count(ns.vms, "VM") }} first</small></span>
     {% else %}
-    <table class="w-full text-sm">
-      <thead>
-        <tr class="border-b border-[#1c2429] text-left text-xs uppercase tracking-wider text-slate-500">
-          <th class="py-1 pr-2">When</th>
-          <th class="py-1 pr-2">Action</th>
-          <th class="py-1 pr-2">Outcome</th>
-          <th class="py-1 pr-2">From</th>
-          <th class="py-1">Details</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for row in activity %}
-        <tr class="border-b border-[#1c2429] text-slate-300 last:border-0">
-          <td class="py-1 pr-2 whitespace-nowrap">{{ row.time }}</td>
-          <td class="py-1 pr-2 font-mono text-xs">{{ row.action }}</td>
-          <td class="py-1 pr-2">{{ row.outcome }}</td>
-          <td class="py-1 pr-2">{{ row.from }}</td>
-          <td class="break-all py-1 text-xs text-slate-400">{{ row.details }}</td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
-    {% endif %}
-  </section>
-  {% endif %}
-
-  {% if is_owner %}
-  <section class="space-y-4 rounded-xl border border-[#1c2429] bg-[#0b0f12] p-5">
-    <h2 class="font-semibold">Settings</h2>
-    <form method="post" action="/namespaces/{{ ns.id }}/rename" class="flex flex-wrap gap-2 items-end">
-      <div>
-        <label class="mb-1 block text-xs text-slate-400" for="rename">Rename</label>
-        <input id="rename" name="name" value="{{ ns.name }}" required maxlength="32" pattern="[a-z0-9]([a-z0-9\-]{0,30}[a-z0-9])?" class="field w-48">
-      </div>
-      <button type="submit" class="btn btn-ghost">Rename</button>
-    </form>
-    {% if !ns.personal %}
-    <form method="post" action="/namespaces/{{ ns.id }}/delete" onsubmit="return confirm('Delete namespace {{ ns.name }}? This cannot be undone.')">
+    <form method="post" action="/namespaces/{{ ns.id }}/delete" data-ajax
+      data-confirm="Delete {{ ns.name }}?"
+      data-confirm-body="Removes the namespace, its quota and the access of {{ self::count(ns.members, "member") }}. This can't be undone."
+      data-confirm-label="Delete namespace">
       <button type="submit" class="btn btn-danger">Delete namespace</button>
     </form>
     {% endif %}
-  </section>
+  </div>
   {% endif %}
-</main>
+</section>
+{% endmatch %}
+{% endblock %}
+
+{% block dialogs %}
+{% match tab %}
+{% when NsTab::Members with { members, grantable } %}
+{% if can_manage %}
+{% call ui::modal("add-member", "Add member to {}"|format(ns.name), "/namespaces/{}/members"|format(ns.id), "Add member") %}
+<div>
+  <label for="member-email">Email</label>
+  <input id="member-email" name="email" type="email" required autocomplete="off" aria-describedby="member-email-hint" class="field">
+  <p class="hint" id="member-email-hint">They need an account on this server</p>
 </div>
+{% include "_role_picker.html" %}
+{% endcall %}
+{% call ui::modal("member-role", "Change role", "", "Save") %}
+<p class="text-sm break" data-text="email"></p>
+{% include "_role_picker.html" %}
+{% endcall %}
+{% endif %}
+{% when NsTab::Settings with { default_quota } %}
+{% call ui::modal("rename-namespace", "Rename {}"|format(ns.name), "/namespaces/{}/rename"|format(ns.id), "Rename") %}
+<div>
+  <label for="ns-rename">Name</label>
+  <input id="ns-rename" name="name" value="{{ ns.name }}" required maxlength="32" autocomplete="off" spellcheck="false" aria-describedby="ns-rename-hint" class="field">
+  <p class="hint" id="ns-rename-hint">CLI commands that use the old name stop working</p>
 </div>
-</body>
-</html>
+{% endcall %}
+{% if nav.platform_admin %}
+{% call ui::modal("edit-quota", "Quota for {}"|format(ns.name), "/namespaces/{}/quota"|format(ns.id), "Save") %}
+<div class="grid grid-cols-2 gap-4">
+  <div><label for="quota-vms">VMs</label><input id="quota-vms" name="max_vms" value="{{ ns.quotas.max_vms }}" inputmode="numeric" required autocomplete="off" class="field"></div>
+  <div><label for="quota-vcpu">vCPU</label><input id="quota-vcpu" name="max_vcpu" value="{{ ns.quotas.max_vcpu }}" inputmode="numeric" required autocomplete="off" class="field"></div>
+  <div><label for="quota-mem">Memory (MiB)</label><input id="quota-mem" name="max_mem_mib" value="{{ ns.quotas.max_mem_mib }}" inputmode="numeric" required autocomplete="off" class="field"></div>
+  <div><label for="quota-disk">Disk (MiB)</label><input id="quota-disk" name="max_disk_mib" value="{{ ns.quotas.max_disk_mib }}" inputmode="numeric" required autocomplete="off" class="field"></div>
+</div>
+<p class="hint">Running VMs keep running if they are over the new limits.</p>
+{% endcall %}
+{% endif %}
+{% when _ %}
+{% endmatch %}
+{% endblock %}

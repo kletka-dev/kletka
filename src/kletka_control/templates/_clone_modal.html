@@ -1,0 +1,21 @@
+{# Opened by a button with data-modal="clone-vm", data-modal-action and data-set-vm. #}
+<dialog id="clone-vm" class="modal modal-sm" aria-labelledby="clone-vm-title">
+  <form method="post" action="" data-ajax>
+    <div class="modal-head">
+      <h2 id="clone-vm-title">Clone <span data-text="vm"></span></h2>
+      {{ ui::close_button() }}
+    </div>
+    <div class="modal-body">
+      <div>
+        <label for="clone-name">Name</label>
+        <input id="clone-name" name="name" maxlength="32" autocomplete="off" spellcheck="false" aria-describedby="clone-name-hint" class="field">
+        <p class="hint" id="clone-name-hint">Leave empty to generate one. The clone copies the disk and keeps your own secrets attached, but not snapshots or published ports.</p>
+      </div>
+    </div>
+    <p class="form-error" data-error role="alert" hidden></p>
+    <div class="modal-foot">
+      <button type="button" class="btn" data-close="reset">Cancel</button>
+      <button type="submit" class="btn btn-primary">Clone</button>
+    </div>
+  </form>
+</dialog>

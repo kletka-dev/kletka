@@ -1,0 +1,7 @@
+<div id="create-open" data-live>
+  {% if let Some(reason) = list.create.blocked %}
+  <span class="blocked"><button type="button" class="btn btn-primary" disabled>{{ ui::icon("plus") }}Create VM</button><small>{{ reason }}</small></span>
+  {% else %}
+  <button type="button" class="btn btn-primary" data-modal="create-vm">{{ ui::icon("plus") }}Create VM</button>
+  {% endif %}
+</div>

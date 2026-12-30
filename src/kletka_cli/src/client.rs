@@ -2,18 +2,13 @@ use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use kletka_types::secrets::{
+    CreateSecretRequest, RevealedSecret, SecretInfo, SetVmSecretsRequest, UpdateSecretRequest,
+    VmSecrets,
+};
 use kletka_types::{
-    AccountInfo,
-    AuditEvent,
-    CreateVmRequest,
-    ImageInfo,
-    Publication,
-    PublishRequest,
-    SnapshotInfo,
-    VersionInfo,
-    Vm,
-    VmStatus,
-    urlencode,
+    AccountInfo, AuditEvent, CreateVmRequest, ImageInfo, Publication, PublishRequest, SnapshotInfo,
+    VersionInfo, Vm, VmStatus, urlencode,
 };
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -387,6 +382,76 @@ impl Client {
         self.send(self.request(Method::POST, &path), "roll back the snapshot")
             .await?;
         Ok(())
+    }
+
+    pub async fn secrets(&self) -> CliResult<Vec<SecretInfo>> {
+        self.json(
+            self.request(Method::GET, "/v1/secrets"),
+            "list your secrets",
+        )
+        .await
+    }
+
+    pub async fn secret(&self, key: &str) -> CliResult<SecretInfo> {
+        let path = format!("/v1/secrets/{}", urlencode(key));
+        self.json(self.request(Method::GET, &path), "look up the secret")
+            .await
+    }
+
+    pub async fn reveal_secret(&self, key: &str) -> CliResult<RevealedSecret> {
+        let path = format!("/v1/secrets/{}/reveal", urlencode(key));
+        self.json(self.request(Method::POST, &path), "reveal the secret")
+            .await
+    }
+
+    pub async fn create_secret(&self, request: &CreateSecretRequest) -> CliResult<SecretInfo> {
+        self.json(
+            self.request(Method::POST, "/v1/secrets").json(request),
+            "create the secret",
+        )
+        .await
+    }
+
+    pub async fn update_secret(
+        &self,
+        key: &str,
+        request: &UpdateSecretRequest,
+    ) -> CliResult<SecretInfo> {
+        let path = format!("/v1/secrets/{}", urlencode(key));
+        self.json(
+            self.request(Method::PATCH, &path).json(request),
+            "update the secret",
+        )
+        .await
+    }
+
+    pub async fn delete_secret(&self, key: &str) -> CliResult<()> {
+        let path = format!("/v1/secrets/{}", urlencode(key));
+        self.send(self.request(Method::DELETE, &path), "delete the secret")
+            .await?;
+        Ok(())
+    }
+
+    pub async fn vm_secrets(&self, vm: &Vm) -> CliResult<VmSecrets> {
+        let path = format!("/v1/vms/{}/secrets", vm.id);
+        self.json(
+            self.request(Method::GET, &path),
+            "list the secrets of the VM",
+        )
+        .await
+    }
+
+    pub async fn set_vm_secrets(
+        &self,
+        vm: &Vm,
+        request: &SetVmSecretsRequest,
+    ) -> CliResult<VmSecrets> {
+        let path = format!("/v1/vms/{}/secrets", vm.id);
+        self.json(
+            self.request(Method::PUT, &path).json(request),
+            "change the secrets of the VM",
+        )
+        .await
     }
 
     pub async fn publish(&self, vm: &Vm, port: u16) -> CliResult<Publication> {
@@ -909,6 +974,7 @@ mod tests {
             disk_mib: Some(0),
             nat: Some(true),
             wireguard_config: None,
+            secrets: vec![],
             ssh_keys: vec![],
             idle_timeout_secs: None,
         }

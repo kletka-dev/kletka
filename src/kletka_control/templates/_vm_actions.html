@@ -1,0 +1,12 @@
+{# Start or stop, for a row and for the VM's own page. #}
+{% if vm.can_stop() %}
+<form method="post" action="/vms/{{ vm.id }}/stop" data-ajax>
+  <button type="submit" class="icon-btn" title="Stop" aria-label="Stop {{ vm.name }}">{{ ui::icon("stop") }}</button>
+</form>
+{% else if vm.can_start() %}
+<form method="post" action="/vms/{{ vm.id }}/start" data-ajax>
+  <button type="submit" class="icon-btn" title="Start" aria-label="Start {{ vm.name }}">{{ ui::icon("start") }}</button>
+</form>
+{% else if let Some(reason) = vm.busy() %}
+<button type="button" class="icon-btn" disabled title="{{ reason }}" aria-label="Start {{ vm.name }}">{{ ui::icon("start") }}</button>
+{% endif %}

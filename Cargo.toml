@@ -11,6 +11,7 @@ opt-level = 3
 argon2 = { version = "0.6.0", features = ["getrandom"] }
 askama = { version = "0.16.1" }
 thiserror = { version = "2.0.21" }
+base64 = { version = "0.23.1" }
 axum = { version = "0.8.9", features = ["ws"] }
 futures-util = { version = "0.3.34" }
 http-body-util = { version = "0.1.5" }

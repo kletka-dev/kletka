@@ -45,6 +45,14 @@ if [ -f "$mnt/wireguard.conf" ]; then
     fi
 fi
 
+if [ -d "$mnt/secrets" ]; then
+    if ! install -d -m 0700 /run/kletka ||
+        ! cp -rT "$mnt/secrets" /run/kletka/secrets.new ||
+        ! mv -T /run/kletka/secrets.new /run/kletka/secrets; then
+        echo "kletka-seed: could not stage secrets"
+    fi
+fi
+
 umount "$mnt"
 rmdir "$mnt"
 echo "kletka-seed: applied identity from $dev"
