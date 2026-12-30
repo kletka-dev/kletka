@@ -12,6 +12,9 @@ log() {
 
 [ -s "$list" ] || exit 0
 
+# kletka-commands waits for the first attempt to end, whichever way.
+trap ': > /run/kletka-packages-tried' EXIT
+
 if command -v dnf > /dev/null; then
     installed() { rpm -q --whatprovides -- "$1" > /dev/null 2>&1; }
     prepare() { :; }

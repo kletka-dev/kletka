@@ -15,6 +15,9 @@ use kletka_types::secrets::{
 mod common;
 use common::*;
 
+/// Each test has a data dir of its own, and so hands out the same addresses as the others.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const NASTY: &str = "a 'b' \"c\" $HOME $(id) `id` #d \\ \\n %h !x ünï";
 
 fn inject_secrets_support(rootfs: &Path) {
@@ -30,8 +33,10 @@ fn inject_secrets_support(rootfs: &Path) {
         ("usr/local/sbin/kletka-seed", "0100755"),
         ("usr/local/sbin/kletka-secrets", "0100755"),
         ("usr/local/sbin/kletka-packages", "0100755"),
+        ("usr/local/sbin/kletka-commands", "0100755"),
         ("usr/lib/systemd/system/kletka-secrets.service", "0100644"),
         ("usr/lib/systemd/system/kletka-packages.service", "0100644"),
+        ("usr/lib/systemd/system/kletka-commands.service", "0100644"),
         ("etc/profile.d/kletka-secrets.sh", "0100644"),
     ] {
         let local = tree.join(path);
@@ -40,7 +45,7 @@ fn inject_secrets_support(rootfs: &Path) {
             local.display()
         ));
     }
-    for unit in ["kletka-secrets", "kletka-packages"] {
+    for unit in ["kletka-secrets", "kletka-packages", "kletka-commands"] {
         commands.push_str(&format!(
             "symlink /etc/systemd/system/multi-user.target.wants/{unit}.service \
              /usr/lib/systemd/system/{unit}.service\n"
@@ -79,6 +84,7 @@ fn bundle(env: &[(&str, &str)], files: &[(&str, &str)], packages: &[&str]) -> Se
             })
             .collect(),
         packages: packages.iter().map(ToString::to_string).collect(),
+        commands: Vec::new(),
     })
     .unwrap()
 }
@@ -110,6 +116,7 @@ async fn secrets_reach_the_guest_and_leave_again() {
     if !have_prerequisites() {
         return;
     }
+    let _turn = ONE_AT_A_TIME.lock().await;
     let Some(source) = source_image() else {
         eprintln!("skipping: no prebuilt image under ~/.local/share/kletka/images/default");
         return;
@@ -229,6 +236,82 @@ async fn secrets_reach_the_guest_and_leave_again() {
     assert_eq!(
         guest(&paths, &vm, "systemctl is-failed kletka-secrets || true").await,
         "active"
+    );
+
+    runtime.delete_vm(&vm.name).await.unwrap();
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// Waits for the commands of this boot to be through, and returns their log.
+async fn commands_log(paths: &KletkaPaths, vm: &VmRecord) -> String {
+    let show = "sudo journalctl -b --no-pager -o cat -u kletka-commands";
+    for _ in 0..60 {
+        let log = guest(paths, vm, show).await;
+        if log.contains("Deactivated") || log.contains("Failed with result") {
+            return log;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    panic!("the commands did not end: {}", guest(paths, vm, show).await);
+}
+
+#[tokio::test]
+#[ignore = "requires firecracker, /dev/kvm and a prebuilt guest image"]
+async fn commands_run_once_per_vm() {
+    if !have_prerequisites() {
+        return;
+    }
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let Some(source) = source_image() else {
+        eprintln!("skipping: no prebuilt image under ~/.local/share/kletka/images/default");
+        return;
+    };
+    let data = std::env::temp_dir().join(format!("kletka-e2e-commands-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let paths = KletkaPaths::with_data_dir(&data);
+    paths.ensure().unwrap();
+    let image = make_overlay_image(&data, &source);
+    inject_secrets_support(&image.join(ROOTFS_FILE));
+    let runtime = VmRuntime::new(paths.clone()).unwrap();
+
+    // `bash` is there already, so that this needs no downloads.
+    let mut secrets = bundle(&[("NASTY", NASTY)], &[], &["bash"]);
+    secrets.commands = vec![
+        "id -un >> ~/ran\nprintf '%s\\n' \"$NASTY\" >> ~/ran".into(),
+        "echo 'echo piped >> ~/ran' | bash".into(),
+        "echo tried >> ~/ran; false | bash".into(),
+    ];
+    let spec = VmSpec {
+        name: "secrets-check".to_string(),
+        image: "default".to_string(),
+        ..VmSpec::default()
+    };
+    let vm = runtime
+        .create_vm_with_wireguard(spec, Some("secrets-check"), None, None, Some(&secrets))
+        .await
+        .unwrap_or_else(|err| panic!("create failed: {err}"));
+    let log = commands_log(&paths, &vm).await;
+    println!("{log}");
+    let first = format!("user\n{NASTY}\npiped\ntried");
+    assert_eq!(guest(&paths, &vm, "cat ~/ran").await, first);
+
+    let vm = restart(&runtime, &vm, &secrets).await;
+    println!("{}", commands_log(&paths, &vm).await);
+    assert_eq!(
+        guest(&paths, &vm, "cat ~/ran").await,
+        format!("{first}\ntried"),
+        "only the failed command runs again"
+    );
+
+    secrets.commands[2] = "echo fixed >> ~/ran".into();
+    let vm = restart(&runtime, &vm, &secrets).await;
+    commands_log(&paths, &vm).await;
+    let vm = restart(&runtime, &vm, &secrets).await;
+    let log = commands_log(&paths, &vm).await;
+    assert!(log.contains("all 3 commands ran before"), "{log}");
+    assert_eq!(
+        guest(&paths, &vm, "cat ~/ran").await,
+        format!("{first}\ntried\nfixed")
     );
 
     runtime.delete_vm(&vm.name).await.unwrap();

@@ -1,0 +1,81 @@
+#!/bin/bash
+
+# Runs the commands of attached secrets as the login user, each of them once per VM: one that
+# succeeded leaves a marker named after its text, so that editing it makes it run again. One that
+# failed is tried again at the next start.
+
+set -uo pipefail
+
+root="${KLETKA_ROOT:-}"
+commands="$root/run/kletka-commands"
+finished="$root/var/lib/kletka/commands"
+
+log() {
+    echo "kletka-commands: $*"
+}
+
+run() {
+    if [ -n "$root" ]; then
+        bash -eo pipefail "$1"
+    else
+        # The login shell provides the variables of the secrets; the script gets a shell of its
+        # own, so that its strict options do not apply to the user's profile.
+        timeout --kill-after=30s 30m \
+            runuser -l user -s /bin/bash -c "exec bash -eo pipefail '$1'"
+    fi
+}
+
+wait_for_packages() {
+    local _
+    for _ in $(seq 1 1800); do
+        if [ ! -s "$root/etc/kletka/packages" ] || [ -e "$root/run/kletka-packages-tried" ]; then
+            return
+        fi
+        sleep 1
+    done
+    log "the packages are still being installed; not waiting any longer"
+}
+
+wait_for_network() {
+    local _
+    for _ in $(seq 1 30); do
+        [ -n "$(ip -4 route show default 2> /dev/null)" ] && return
+        sleep 1
+    done
+    log "this VM has no network; running the commands anyway"
+}
+
+umask 077
+mkdir -p "$finished" || exit 1
+
+pending=()
+for ((n = 0; ; n++)); do
+    [ -f "$commands/$n" ] || break
+    sum="$(sha256sum < "$commands/$n")" || exit 1
+    [ -e "$finished/${sum%% *}" ] || pending+=("$n ${sum%% *}")
+done
+if [ "${#pending[@]}" = 0 ]; then
+    log "all $n commands ran before"
+    exit 0
+fi
+
+wait_for_packages
+[ -n "$root" ] || wait_for_network
+
+failed=0
+for item in "${pending[@]}"; do
+    read -r n sum <<< "$item"
+    IFS= read -r title < "$commands/$n"
+    log "running: ${title:0:100}"
+    status=0
+    run "$commands/$n" < /dev/null 2>&1 || status=$?
+    if [ "$status" = 0 ]; then
+        : > "$finished/$sum" || failed=1
+        log "finished: ${title:0:100}"
+    else
+        [ "$status" != 124 ] || log "stopped after 30 minutes"
+        log "failed with status $status, will run again at the next start: ${title:0:100}"
+        failed=1
+    fi
+done
+exit "$failed"

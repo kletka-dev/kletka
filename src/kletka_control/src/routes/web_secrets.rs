@@ -10,9 +10,9 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use kletka_types::secrets::{
     CreateSecretRequest, SecretFileInput, SecretFileOwner, SecretInfo, Sensitive,
-    UpdateSecretRequest, normalize_secret_mode, normalize_secret_path, validate_secret_description,
-    validate_secret_env_key, validate_secret_env_value, validate_secret_name,
-    validate_secret_package,
+    UpdateSecretRequest, normalize_secret_command, normalize_secret_mode, normalize_secret_path,
+    validate_secret_description, validate_secret_env_key, validate_secret_env_value,
+    validate_secret_name, validate_secret_package,
 };
 use serde::Deserialize;
 
@@ -56,6 +56,7 @@ impl From<SecretInfo> for SecretView {
             (info.env.len(), "variable"),
             (info.files.len(), "file"),
             (info.packages.len(), "package"),
+            (info.commands.len(), "command"),
         ]
         .into_iter()
         .filter(|(n, _)| *n > 0)
@@ -165,6 +166,7 @@ pub struct SecretForm {
     pub files: Vec<FileRow>,
     pub remove_files: Vec<String>,
     pub packages: Option<Vec<String>>,
+    pub commands: Option<Vec<String>>,
 }
 
 /// An error and the input it belongs to, such as `env-3-key`.
@@ -262,6 +264,9 @@ impl SecretForm {
         for (index, package) in self.packages.iter().flatten().enumerate() {
             validate_secret_package(package).map_err(at(format!("packages-{index}")))?;
         }
+        for (index, command) in self.commands.iter().flatten().enumerate() {
+            normalize_secret_command(command).map_err(at(format!("commands-{index}")))?;
+        }
         Ok(UpdateSecretRequest {
             name,
             description,
@@ -269,6 +274,7 @@ impl SecretForm {
             files,
             remove_files: self.remove_files,
             packages: self.packages,
+            commands: self.commands,
         })
     }
 }
@@ -294,6 +300,7 @@ pub async fn create(
                 .collect(),
             files: req.files,
             packages: req.packages.unwrap_or_default(),
+            commands: req.commands.unwrap_or_default(),
         };
         let (_, Json(info)) = api::create(State(state), user.identity(), meta, Json(req)).await?;
         Ok(info)
@@ -576,6 +583,7 @@ mod tests {
                 "files-0-mode",
             ),
             (json!({ "packages": ["jq", "--bad"] }), "packages-1"),
+            (json!({ "commands": ["true", "a\u{1b}"] }), "commands-1"),
         ] {
             let mut new = body.clone();
             if new.get("name").is_none() {

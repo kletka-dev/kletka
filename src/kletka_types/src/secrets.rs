@@ -14,6 +14,9 @@ pub const MAX_SECRET_DESCRIPTION_LEN: usize = 200;
 pub const MAX_SECRET_ENV_VARS: usize = 100;
 pub const MAX_SECRET_FILES: usize = 50;
 pub const MAX_SECRET_PACKAGES: usize = 100;
+pub const MAX_SECRET_COMMANDS: usize = 20;
+/// All commands of one secret. Small, because a command can run a script from a file.
+pub const MAX_SECRET_COMMAND_BYTES: usize = 8 * 1024;
 pub const MAX_SECRET_ENV_KEY_LEN: usize = 128;
 pub const MAX_SECRET_PATH_LEN: usize = 512;
 pub const MAX_SECRET_PACKAGE_LEN: usize = 128;
@@ -97,6 +100,9 @@ pub struct SecretInfo {
     pub env: Vec<String>,
     pub files: Vec<SecretFileInfo>,
     pub packages: Vec<String>,
+    /// Shell scripts that run once per VM, as the login user. Not treated as secret.
+    #[serde(default)]
+    pub commands: Vec<String>,
     pub size_bytes: usize,
     pub vms: Vec<SecretVm>,
     #[serde(with = "time::rfc3339")]
@@ -121,6 +127,8 @@ pub struct RevealedSecret {
     pub env: BTreeMap<String, Sensitive>,
     pub files: Vec<RevealedSecretFile>,
     pub packages: Vec<String>,
+    #[serde(default)]
+    pub commands: Vec<String>,
 }
 
 /// A file to add or change. For a file the secret already has, anything left out stays as it is.
@@ -148,9 +156,12 @@ pub struct CreateSecretRequest {
     pub files: Vec<SecretFileInput>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub packages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<String>,
 }
 
-/// Only what is listed changes. A `null` variable is removed; `packages` replaces the list.
+/// Only what is listed changes. A `null` variable is removed; `packages` and
+/// `commands` replace the whole list.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateSecretRequest {
@@ -166,6 +177,8 @@ pub struct UpdateSecretRequest {
     pub remove_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub packages: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commands: Option<Vec<String>>,
 }
 
 impl UpdateSecretRequest {
@@ -174,6 +187,7 @@ impl UpdateSecretRequest {
             || !self.files.is_empty()
             || !self.remove_files.is_empty()
             || self.packages.is_some()
+            || self.commands.is_some()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -240,6 +254,8 @@ pub struct SecretContents {
     pub files: BTreeMap<String, SecretFile>,
     #[serde(default)]
     pub packages: Vec<String>,
+    #[serde(default)]
+    pub commands: Vec<String>,
 }
 
 impl SecretContents {
@@ -253,6 +269,7 @@ impl SecretContents {
                 .collect(),
             files: req.files.clone(),
             packages: Some(req.packages.clone()),
+            commands: Some(req.commands.clone()),
             ..Default::default()
         })?;
         Ok(contents)
@@ -318,6 +335,12 @@ impl SecretContents {
                 self.add_package(package);
             }
         }
+        if let Some(commands) = &req.commands {
+            self.commands.clear();
+            for command in commands {
+                self.add_command(normalize_secret_command(command)?);
+            }
+        }
         self.check_limits()
     }
 
@@ -326,6 +349,7 @@ impl SecretContents {
             (self.env.len(), MAX_SECRET_ENV_VARS, "variables"),
             (self.files.len(), MAX_SECRET_FILES, "files"),
             (self.packages.len(), MAX_SECRET_PACKAGES, "packages"),
+            (self.commands.len(), MAX_SECRET_COMMANDS, "commands"),
         ] {
             if count > max {
                 return Err(format!(
@@ -344,6 +368,13 @@ impl SecretContents {
                     "'{path}' cannot be both a file and the folder of '{nested}'"
                 ));
             }
+        }
+        if self.command_bytes() > MAX_SECRET_COMMAND_BYTES {
+            return Err(format!(
+                "the commands of a secret are limited to {} KiB in total; put a long script into \
+                 a file and run that",
+                MAX_SECRET_COMMAND_BYTES / 1024
+            ));
         }
         if self.env_bytes() > MAX_SECRET_ENV_BYTES {
             return Err(format!(
@@ -369,13 +400,26 @@ impl SecretContents {
         }
     }
 
-    /// Lays `other` over this one: its variables and files win, packages add up.
+    fn add_command(&mut self, command: String) {
+        if !self.commands.contains(&command) {
+            self.commands.push(command);
+        }
+    }
+
+    /// Lays `other` over this one: its variables and files win, packages and commands add up.
     pub fn merge(&mut self, other: Self) {
         self.env.extend(other.env);
         self.files.extend(other.files);
         for package in &other.packages {
             self.add_package(package);
         }
+        for command in other.commands {
+            self.add_command(command);
+        }
+    }
+
+    fn command_bytes(&self) -> usize {
+        self.commands.iter().map(String::len).sum()
     }
 
     pub fn env_bytes(&self) -> usize {
@@ -393,6 +437,7 @@ impl SecretContents {
                 .map(|(path, file)| path.len() + file.size())
                 .sum::<usize>()
             + self.packages.iter().map(String::len).sum::<usize>()
+            + self.command_bytes()
     }
 
     pub fn file_infos(&self) -> Vec<SecretFileInfo> {
@@ -598,6 +643,20 @@ pub fn validate_secret_package(package: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+pub fn normalize_secret_command(command: &str) -> Result<String, String> {
+    let command = command.replace("\r\n", "\n").trim().to_string();
+    if command.is_empty() {
+        return Err("a command cannot be empty".to_string());
+    }
+    if command
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return Err("a command cannot have control characters".to_string());
+    }
+    Ok(command)
 }
 
 #[cfg(test)]
@@ -827,6 +886,27 @@ mod tests {
     }
 
     #[test]
+    fn commands_keep_their_order_and_run_once() {
+        let with = |commands: &[&str]| {
+            SecretContents::from_create(&CreateSecretRequest {
+                commands: commands.iter().map(ToString::to_string).collect(),
+                ..Default::default()
+            })
+        };
+        let mut merged = with(&[" b\r\nc \n", "a"]).unwrap();
+        assert_eq!(merged.commands, ["b\nc", "a"]);
+        merged.merge(with(&["z", "a"]).unwrap());
+        assert_eq!(merged.commands, ["b\nc", "a", "z"]);
+        for bad in ["", " \n", "a\0b", "a\x1bb"] {
+            assert!(with(&[bad]).is_err(), "{bad:?}");
+        }
+        assert!(with(&[&"x".repeat(MAX_SECRET_COMMAND_BYTES)]).is_ok());
+        assert!(with(&[&"x".repeat(MAX_SECRET_COMMAND_BYTES + 1)]).is_err());
+        let many: Vec<String> = (0..=MAX_SECRET_COMMANDS).map(|n| n.to_string()).collect();
+        assert!(with(&many.iter().map(String::as_str).collect::<Vec<_>>()).is_err());
+    }
+
+    #[test]
     fn limits_are_enforced() {
         let create = |req: CreateSecretRequest| SecretContents::from_create(&req);
         let sized = |bytes: usize| CreateSecretRequest {
@@ -875,8 +955,10 @@ mod tests {
         bundle
             .env
             .insert("K".into(), "\"".repeat(MAX_SECRET_ENV_BYTES - 1).into());
+        let command_bytes = MAX_SECRETS_PER_VM * MAX_SECRET_COMMAND_BYTES;
+        bundle.commands.push("\"".repeat(command_bytes));
         let files = MAX_SECRETS_PER_VM * MAX_SECRET_FILES;
-        let each = (MAX_SECRET_BUNDLE_BYTES - MAX_SECRET_ENV_BYTES) / files;
+        let each = (MAX_SECRET_BUNDLE_BYTES - MAX_SECRET_ENV_BYTES - command_bytes) / files;
         for n in 0..files {
             let path = format!("/{n:03}");
             bundle.files.insert(

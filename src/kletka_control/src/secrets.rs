@@ -23,6 +23,7 @@ pub struct SecretRow {
     pub env_keys: String,
     pub files: String,
     pub packages: String,
+    pub commands: String,
     pub env_bytes: i64,
     pub size_bytes: i64,
     pub revision: i64,
@@ -50,6 +51,7 @@ impl SecretRow {
             env: serde_json::from_str(&self.env_keys).map_err(corrupt)?,
             files: serde_json::from_str(&self.files).map_err(corrupt)?,
             packages: serde_json::from_str(&self.packages).map_err(corrupt)?,
+            commands: serde_json::from_str(&self.commands).map_err(corrupt)?,
             size_bytes: self.size_bytes.max(0) as usize,
             vms,
             created_at: crate::db::timestamp(self.created_at),
@@ -63,6 +65,7 @@ struct Metadata {
     env_keys: String,
     files: String,
     packages: String,
+    commands: String,
     env_bytes: i64,
     size_bytes: i64,
 }
@@ -74,6 +77,7 @@ impl Metadata {
             env_keys: json(contents.env.keys().cloned().collect()),
             files: json(serde_json::json!(contents.file_infos())),
             packages: json(serde_json::json!(contents.packages)),
+            commands: json(serde_json::json!(contents.commands)),
             env_bytes: contents.env_bytes() as i64,
             size_bytes: contents.size() as i64,
         }
@@ -163,8 +167,8 @@ pub async fn create(
     let mut tx = state.db.begin().await?;
     let insert = crate::db::query(
         "INSERT INTO account_secrets (id, user_id, name, description, env_keys, files, packages, \
-         env_bytes, size_bytes, revision, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         commands, env_bytes, size_bytes, revision, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id.to_string())
     .bind(user_id.to_string())
@@ -173,6 +177,7 @@ pub async fn create(
     .bind(metadata.env_keys)
     .bind(metadata.files)
     .bind(metadata.packages)
+    .bind(metadata.commands)
     .bind(metadata.env_bytes)
     .bind(metadata.size_bytes)
     .bind(crate::k8s::FIRST_REVISION)
@@ -262,12 +267,13 @@ pub async fn store(
     // A request that stored newer contents may have come here first.
     let metadata = Metadata::of(contents);
     crate::db::query(
-        "UPDATE account_secrets SET env_keys = ?, files = ?, packages = ?, env_bytes = ?, \
-         size_bytes = ?, revision = ?, updated_at = ? WHERE id = ? AND revision < ?",
+        "UPDATE account_secrets SET env_keys = ?, files = ?, packages = ?, commands = ?, \
+         env_bytes = ?, size_bytes = ?, revision = ?, updated_at = ? WHERE id = ? AND revision < ?",
     )
     .bind(metadata.env_keys)
     .bind(metadata.files)
     .bind(metadata.packages)
+    .bind(metadata.commands)
     .bind(metadata.env_bytes)
     .bind(metadata.size_bytes)
     .bind(revision)

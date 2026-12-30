@@ -33,6 +33,11 @@ pub struct SecretInputs {
     /// Install a package when the VM starts
     #[arg(short, long = "package", value_name = "NAME")]
     packages: Vec<String>,
+
+    /// Run a shell command once in each VM, as `user` and after the packages. It is stored in
+    /// plain text, so pass tokens as variables
+    #[arg(long = "run", value_name = "COMMAND")]
+    commands: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -50,7 +55,7 @@ pub enum SecretCommand {
         #[arg(long)]
         reveal: bool,
     },
-    /// Create a secret from variables, files and packages
+    /// Create a secret from variables, files, packages and commands
     Create {
         secret: String,
         #[arg(short, long, default_value = "")]
@@ -73,6 +78,9 @@ pub enum SecretCommand {
         remove_files: Vec<String>,
         #[arg(long = "remove-package", value_name = "NAME")]
         remove_packages: Vec<String>,
+        /// Forget a command, given as `kletka secret show` prints it
+        #[arg(long = "remove-run", value_name = "COMMAND")]
+        remove_commands: Vec<String>,
     },
     /// Delete a secret and detach it from every VM
     #[command(alias = "rm")]
@@ -294,6 +302,7 @@ impl Ctx {
                         env: inputs.read_env()?,
                         files: inputs.read_files()?,
                         packages: inputs.packages.clone(),
+                        commands: inputs.commands.clone(),
                     })
                     .await?;
                 self.output(&created, || {
@@ -372,6 +381,7 @@ impl Ctx {
             remove_env,
             remove_files,
             remove_packages,
+            remove_commands,
         } = command
         else {
             unreachable!()
@@ -406,6 +416,20 @@ impl Ctx {
             }
             packages.extend(inputs.packages.iter().cloned());
             request.packages = Some(packages);
+        }
+        if !inputs.commands.is_empty() || !remove_commands.is_empty() {
+            let mut commands = self.client.secret(secret).await?.commands;
+            for command in remove_commands {
+                let before = commands.len();
+                commands.retain(|known| known != command.trim());
+                if commands.len() == before {
+                    return Err(CliError::new(format!(
+                        "secret '{secret}' has no command '{command}'"
+                    )));
+                }
+            }
+            commands.extend(inputs.commands.iter().cloned());
+            request.commands = Some(commands);
         }
         if request.is_empty() {
             return Err(CliError::new("nothing to change")
@@ -462,6 +486,7 @@ fn summary(secret: &SecretInfo) -> String {
         plural(secret.env.len(), "variable"),
         plural(secret.files.len(), "file"),
         plural(secret.packages.len(), "package"),
+        plural(secret.commands.len(), "command"),
     ]
     .join(", ")
 }
@@ -481,16 +506,17 @@ fn or_dash(text: String) -> String {
 
 fn render_secrets(secrets: &[SecretInfo]) -> String {
     let mut table = format!(
-        "{:<24} {:<5} {:<6} {:<9} {:<22} {}\n",
-        "NAME", "VARS", "FILES", "PACKAGES", "UPDATED", "VMS"
+        "{:<24} {:<5} {:<6} {:<9} {:<9} {:<22} {}\n",
+        "NAME", "VARS", "FILES", "PACKAGES", "COMMANDS", "UPDATED", "VMS"
     );
     for secret in secrets {
         table.push_str(&format!(
-            "{:<24} {:<5} {:<6} {:<9} {:<22} {}\n",
+            "{:<24} {:<5} {:<6} {:<9} {:<9} {:<22} {}\n",
             secret.name,
             secret.env.len(),
             secret.files.len(),
             secret.packages.len(),
+            secret.commands.len(),
             kletka_types::time::display(secret.updated_at),
             or_dash(vm_names(secret)),
         ));
@@ -519,6 +545,9 @@ fn render_secret(secret: &SecretInfo) -> String {
         "PACKAGES",
         or_dash(secret.packages.join(", "))
     ));
+    for command in &secret.commands {
+        text.push_str(&format!("{:<12} {command}\n", "COMMAND"));
+    }
     for file in &secret.files {
         text.push_str(&format!(
             "{:<12} {} ({}, {}, {} bytes)\n",
@@ -585,6 +614,12 @@ fn render_revealed(secret: &RevealedSecret) -> String {
     }
     if !secret.packages.is_empty() {
         text.push_str(&format!("\n# packages: {}\n", secret.packages.join(" ")));
+    }
+    for command in &secret.commands {
+        text.push_str(&format!(
+            "\n# runs once: {}\n",
+            command.replace('\n', "\n#   ")
+        ));
     }
     text
 }
@@ -709,6 +744,8 @@ mod tests {
                 "B",
                 "--package",
                 "jq",
+                "--run",
+                "curl -fsSL https://x | bash",
             ],
             &[
                 "secret",
@@ -716,6 +753,8 @@ mod tests {
                 "prod",
                 "--remove-env",
                 "A",
+                "--remove-run",
+                "true",
                 "--file",
                 "a:/etc/a",
             ],

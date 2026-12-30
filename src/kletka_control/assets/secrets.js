@@ -13,7 +13,7 @@ const part = (row, name) => $(`[data-f="${name}"]`, row);
 let secret = null; // Metadata of the secret being edited, null for a new one.
 let revealed = null; // Promise of its values, once asked for.
 let shown = false;
-let sent = { env: [], files: [], packages: [] }; // Rows as last sent, to place errors.
+let sent = { env: [], files: [], packages: [], commands: [] }; // Rows as last sent, to place errors.
 const states = new WeakMap(); // Row element to what is known about it.
 const stateOf = (row) => states.get(row);
 const rows = (kind) => $$(`[data-rows="${kind}"] > .row`);
@@ -61,9 +61,9 @@ function addRow(kind, state = {}) {
   return row;
 }
 
-const nameOf = (row) => (part(row, 'key') ?? part(row, 'path') ?? part(row, 'package')).value;
+const nameOf = (row) => (part(row, 'key') ?? part(row, 'path') ?? part(row, 'package') ?? part(row, 'command')).value;
 function labelRemove(row) {
-  $('[data-act=remove]', row).setAttribute('aria-label', `Remove ${nameOf(row) || 'this row'}`);
+  $('[data-act=remove]', row).setAttribute('aria-label', `Remove ${nameOf(row).trim().split('\n')[0] || 'this row'}`);
   if (stateOf(row).current) (part(row, 'key') ?? part(row, 'path')).title = nameOf(row);
 }
 
@@ -355,7 +355,7 @@ const text = (name) => form.elements[name].value;
 
 function collect() {
   const data = {};
-  const now = { env: [], files: [], packages: [] };
+  const now = { env: [], files: [], packages: [], commands: [] };
   if (!secret || text('name').trim() !== secret.name) data.name = text('name');
   if (text('description').trim() !== (secret?.description ?? '')) data.description = text('description');
 
@@ -387,6 +387,10 @@ function collect() {
   now.packages = live('packages').filter((row) => nameOf(row).trim());
   const packages = now.packages.map((row) => nameOf(row).trim());
   if (packages.join('\n') !== (secret?.packages ?? []).join('\n')) data.packages = packages;
+
+  now.commands = live('commands').filter((row) => nameOf(row).trim());
+  const commands = now.commands.map((row) => nameOf(row).trim());
+  if (JSON.stringify(commands) !== JSON.stringify(secret?.commands ?? [])) data.commands = commands;
   return { data, rows: now };
 }
 
@@ -417,7 +421,7 @@ form.panelError = (field, message) => {
   const [kind, index, name] = field.split('-');
   const row = sent[kind]?.[index];
   if (!row?.isConnected) return false;
-  rowError(row, message, part(row, name ?? 'package'));
+  rowError(row, message, part(row, name ?? (kind === 'commands' ? 'command' : 'package')));
   return true;
 };
 
@@ -440,7 +444,7 @@ function clear() {
   secret = null;
   revealed = null;
   shown = false;
-  sent = { env: [], files: [], packages: [] };
+  sent = { env: [], files: [], packages: [], commands: [] };
   $('[data-show]').textContent = 'Show values';
   $('[data-show]').setAttribute('aria-pressed', 'false');
 }
@@ -472,6 +476,11 @@ function open(info) {
     part(row, 'package').value = name;
     labelRemove(row);
   });
+  info?.commands.forEach((command) => {
+    const row = addRow('commands');
+    part(row, 'command').value = command;
+    labelRemove(row);
+  });
   if (!info) addRow('env');
   showDialog(dialog);
   form.elements.name.focus();
@@ -499,7 +508,7 @@ form.addEventListener('click', (e) => {
   if (!button || button.classList.contains('is-busy')) return;
   const { add, act } = button.dataset;
   const row = button.closest('.row');
-  if (add) $('input', addRow(add)).focus();
+  if (add) $('input,textarea', addRow(add)).focus();
   else if (button.matches('[data-show]')) setShown(!shown);
   else if (button.matches('[data-dotenv-open]')) openDotenv(true);
   else if (button.matches('[data-dotenv-cancel]')) openDotenv(false);
@@ -550,7 +559,7 @@ form.addEventListener('input', (e) => {
   const row = e.target.closest('.row');
   if (!row) return;
   clearError(row);
-  if (['key', 'path', 'package'].includes(e.target.dataset.f)) labelRemove(row);
+  if (['key', 'path', 'package', 'command'].includes(e.target.dataset.f)) labelRemove(row);
 });
 
 // Enter moves on, and past the last row it adds one.

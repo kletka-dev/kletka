@@ -1,0 +1,12 @@
+[Unit]
+Description=Kletka run-once commands of attached secrets
+After=kletka-secrets.service kletka-wireguard.service NetworkManager.service
+ConditionPathExists=/usr/local/sbin/kletka-commands
+ConditionPathExists=/run/kletka-commands
+
+[Service]
+Type=exec
+ExecStart=/usr/local/sbin/kletka-commands
+
+[Install]
+WantedBy=multi-user.target

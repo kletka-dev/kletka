@@ -225,7 +225,7 @@ pub enum Command {
         command: SnapshotCommand,
     },
 
-    /// Manage variables, files and packages that VMs get when they start
+    /// Manage variables, files, packages and commands that VMs get when they start
     Secret {
         #[command(subcommand)]
         command: SecretCommand,

@@ -23,6 +23,7 @@ fn counts(name: &str, contents: &SecretContents) -> serde_json::Value {
         "env": contents.env.len(),
         "files": contents.files.len(),
         "packages": contents.packages.len(),
+        "commands": contents.commands.len(),
     })
 }
 
@@ -175,6 +176,7 @@ pub async fn reveal(
             .collect(),
         env: contents.env,
         packages: contents.packages,
+        commands: contents.commands,
     };
     Ok(([(CACHE_CONTROL, "no-store")], Json(revealed)))
 }
@@ -394,6 +396,7 @@ mod tests {
             "env": { "TOKEN": "hunter2", "URL": "https://x/?a=$b" },
             "files": [{ "path": "~/.npmrc", "content_base64": b64("file-body") }],
             "packages": ["jq"],
+            "commands": ["curl -fsSL https://x/install.sh | bash"],
         })
     }
 
@@ -417,6 +420,8 @@ mod tests {
             json!([{ "path": "/home/user/.npmrc", "mode": "0600", "owner": "user", "size": 9 }])
         );
         assert_eq!(shown["packages"], json!(["jq"]));
+        assert_eq!(shown["commands"], sample("x")["commands"]);
+        assert_eq!(h.bundle(&vm).commands.len(), 1);
         assert_eq!(shown["vms"], json!([{ "id": vm, "name": "web" }]));
         assert_eq!(listed, json!([shown]));
 
@@ -524,6 +529,7 @@ mod tests {
         assert_eq!(revealed["files"][0]["mode"], "0644");
         assert_eq!(revealed["files"][0]["content_base64"], b64("file-body"));
         assert_eq!(revealed["packages"], json!(["jq"]));
+        assert_eq!(revealed["commands"], sample("x")["commands"]);
 
         let taken = json!({ "name": "other", "env": { "NEW": "lost" } });
         let (status, _) = h.send(&token, "PATCH", "/v1/secrets/live", taken).await;

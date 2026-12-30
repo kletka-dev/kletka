@@ -21,6 +21,14 @@ pub(crate) fn write_seed(seed_dir: &Path, bundle: &SecretContents) -> Result<(),
     write("sshd.conf", sshd_config(bundle).as_bytes())?;
     write("packages", lines(&bundle.packages).as_bytes())?;
 
+    if !bundle.commands.is_empty() {
+        fs::create_dir(dir.join("commands"))
+            .map_err(|err| format!("cannot create the commands dir: {err}"))?;
+    }
+    for (index, command) in bundle.commands.iter().enumerate() {
+        write(&format!("commands/{index}"), format!("{command}\n").as_bytes())?;
+    }
+
     let mut list = Vec::new();
     for (index, (path, file)) in bundle.files.iter().enumerate() {
         write(
@@ -258,15 +266,21 @@ mod tests {
 
         fn boot(&self, bundle: &SecretContents) -> (bool, String) {
             write_seed(&self.path("run/kletka"), bundle).unwrap();
+            let result = self.script("kletka-secrets");
+            assert!(!self.path("run/kletka/secrets").exists());
+            result
+        }
+
+        fn script(&self, name: &str) -> (bool, String) {
+            let scripts = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../docker/rootfs/rootfs/usr/local/sbin"
+            );
             let output = Command::new("bash")
-                .arg(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../docker/rootfs/rootfs/usr/local/sbin/kletka-secrets"
-                ))
+                .arg(Path::new(scripts).join(name))
                 .env("KLETKA_ROOT", self.0.path())
                 .output()
                 .unwrap();
-            assert!(!self.path("run/kletka/secrets").exists());
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(stderr.is_empty(), "{stderr}");
             (
@@ -365,6 +379,49 @@ mod tests {
         guest.boot_files(&[]);
         assert_eq!(guest.read("/etc/a").as_deref(), Some("original"));
         assert!(!guest.path("/etc/b").exists());
+    }
+
+    #[test]
+    fn commands_run_until_they_succeed_once() {
+        let guest = Guest::new("secrets-commands");
+        let out = guest.path("/out");
+        let boot = |commands: &[String]| {
+            let bundle = SecretContents::from_create(&CreateSecretRequest {
+                commands: commands.to_vec(),
+                ..Default::default()
+            })
+            .unwrap();
+            let (ok, log) = guest.boot(&bundle);
+            assert!(ok, "{log}");
+            guest.script("kletka-commands")
+        };
+        let say = |word: &str| format!("echo {word} >> '{}'", out.display());
+        let commands = [
+            say("one"),
+            // Neither a failing download nor a failing line may pass for a success.
+            format!("{}\nfalse | cat\n{}", say("two"), say("never")),
+            format!("cat\n{}", say("three")),
+        ];
+
+        let (ok, log) = boot(&commands);
+        assert!(!ok, "{log}");
+        assert_eq!(guest.read("/out").as_deref(), Some("one\ntwo\nthree\n"));
+        assert_eq!(guest.mode("/run/kletka-commands"), 0o750);
+        assert_eq!(guest.mode("/run/kletka-commands/0"), 0o640);
+
+        boot(&commands);
+        assert_eq!(
+            guest.read("/out").as_deref(),
+            Some("one\ntwo\nthree\ntwo\n"),
+            "only the failed one runs again"
+        );
+
+        let (ok, log) = boot(&[say("one"), say("edited")]);
+        assert!(ok, "{log}");
+        assert!(guest.read("/out").unwrap().ends_with("two\nedited\n"));
+
+        boot(&[]);
+        assert!(!guest.path("/run/kletka-commands").exists());
     }
 
     #[test]
