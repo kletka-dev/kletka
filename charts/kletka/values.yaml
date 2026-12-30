@@ -111,6 +111,8 @@ vms:
   storageClass: ""
   diskSlackMib: 4096
   memoryOverheadMib: 256
+  memoryOverheadPercent: 10
+  cpuOvercommit: 2
   idleTimeoutSecs: 28800
   networkPolicy:
     enabled: true

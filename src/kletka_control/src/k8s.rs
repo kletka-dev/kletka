@@ -38,6 +38,8 @@ pub const SCHEDULING_SWEEP_INTERVAL_SECS: u64 = 60;
 const SWEEP_TIMEOUT_SECS: u64 = 60;
 const OBSERVER_RESTART_PAUSE_SECS: u64 = 5;
 pub const WATCH_STALL_SECS: u64 = 600;
+pub const MAINTENANCE_POD_DEADLINE_SECS: i64 = 30 * 60;
+const CLAIM_DELETE_GRACE_SECS: i64 = 10 * 60;
 
 fn agent_url(addr: &str, path: &str) -> String {
     format!("http://{addr}:{AGENT_PORT}{path}")
@@ -58,6 +60,8 @@ pub struct K8sConfig {
     pub disk_slack_mib: usize,
     pub vm_storage_class: Option<String>,
     pub memory_overhead_mib: usize,
+    pub memory_overhead_percent: usize,
+    pub cpu_overcommit: usize,
     pub vm_service_account: Option<String>,
 }
 
@@ -105,6 +109,8 @@ impl Default for K8sConfig {
             disk_slack_mib: 4096,
             vm_storage_class: env("KLETKA_VM_STORAGE_CLASS"),
             memory_overhead_mib: 256,
+            memory_overhead_percent: 10,
+            cpu_overcommit: 2,
             vm_service_account: None,
         }
     }
@@ -166,6 +172,16 @@ impl K8sConfig {
         }
         if let Some(overhead) = env("KLETKA_VM_MEMORY_OVERHEAD_MIB").and_then(|v| v.parse().ok()) {
             config.memory_overhead_mib = overhead;
+        }
+        if let Some(percent) = env("KLETKA_VM_MEMORY_OVERHEAD_PERCENT").and_then(|v| v.parse().ok())
+        {
+            config.memory_overhead_percent = percent;
+        }
+        if let Some(overcommit) = env("KLETKA_VM_CPU_OVERCOMMIT")
+            .and_then(|v| v.parse().ok())
+            .filter(|overcommit: &usize| *overcommit >= 1)
+        {
+            config.cpu_overcommit = overcommit;
         }
         config
     }
@@ -372,9 +388,23 @@ impl PodIntent {
         self == Self::Rebase
     }
 
+    fn maintenance(self) -> bool {
+        self == Self::Maintain
+    }
+
     fn autostart(self) -> bool {
         self != Self::Maintain
     }
+}
+
+fn pod_memory_mib(config: &K8sConfig, guest_mib: usize) -> usize {
+    guest_mib
+        .saturating_add(config.memory_overhead_mib)
+        .saturating_add(guest_mib.saturating_mul(config.memory_overhead_percent) / 100)
+}
+
+fn cpu_request_millis(vcpu: usize, overcommit: usize) -> usize {
+    (vcpu * 1000).div_ceil(overcommit.max(1))
 }
 
 pub fn build_pod(
@@ -386,13 +416,22 @@ pub fn build_pod(
     guest_image: &str,
     intent: PodIntent,
 ) -> Pod {
-    let memory_mib = spec.memory_mib + config.memory_overhead_mib;
-    let resources = BTreeMap::from([
-        ("cpu".to_string(), Quantity(spec.vcpu.to_string())),
-        ("memory".to_string(), Quantity(format!("{memory_mib}Mi"))),
+    let memory = Quantity(format!("{}Mi", pod_memory_mib(config, spec.memory_mib)));
+    let shared = BTreeMap::from([
+        ("memory".to_string(), memory),
         (KVM_RESOURCE.to_string(), Quantity("1".to_string())),
         (TUN_RESOURCE.to_string(), Quantity("1".to_string())),
     ]);
+    let mut requests = shared.clone();
+    requests.insert(
+        "cpu".to_string(),
+        Quantity(format!(
+            "{}m",
+            cpu_request_millis(spec.vcpu, config.cpu_overcommit)
+        )),
+    );
+    let mut limits = shared;
+    limits.insert("cpu".to_string(), Quantity(spec.vcpu.to_string()));
     Pod {
         metadata: ObjectMeta {
             name: Some(pod_name(vm_id)),
@@ -404,6 +443,9 @@ pub fn build_pod(
             service_account_name: config.vm_service_account.clone(),
             automount_service_account_token: Some(false),
             termination_grace_period_seconds: Some(60),
+            active_deadline_seconds: intent
+                .maintenance()
+                .then_some(MAINTENANCE_POD_DEADLINE_SECS),
             node_selector: Some(config.node_selector.clone()),
             tolerations: Some(vec![Toleration {
                 key: Some(config.taint_key.clone()),
@@ -509,8 +551,8 @@ pub fn build_pod(
                     ..Default::default()
                 }]),
                 resources: Some(ResourceRequirements {
-                    requests: Some(resources.clone()),
-                    limits: Some(resources),
+                    requests: Some(requests),
+                    limits: Some(limits),
                     ..Default::default()
                 }),
                 readiness_probe: Some(Probe {
@@ -721,7 +763,24 @@ impl K8sProvisioner {
         Self::for_tests_with_client(
             config,
             Client::new(
-                tower::service_fn(|_req: axum::http::Request<kube::client::Body>| async move {
+                tower::service_fn(|req: axum::http::Request<kube::client::Body>| async move {
+                    if req.method() == axum::http::Method::DELETE {
+                        let not_found = serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "Status",
+                            "status": "Failure",
+                            "reason": "NotFound",
+                            "code": 404,
+                            "message": "no cluster in tests",
+                        });
+                        return Ok(axum::http::Response::builder()
+                            .status(404)
+                            .header("content-type", "application/json")
+                            .body(kube::client::Body::from(
+                                serde_json::to_vec(&not_found).unwrap(),
+                            ))
+                            .unwrap());
+                    }
                     let error: tower::BoxError =
                         std::io::Error::other("no cluster in tests").into();
                     Err::<axum::http::Response<kube::client::Body>, tower::BoxError>(error)
@@ -1091,29 +1150,40 @@ impl K8sProvisioner {
         maintenance: bool,
         body: kletka_types::SnapshotRequest,
     ) -> ApiResult<serde_json::Value> {
-        if maintenance {
-            let images = self.pinned_pod_images(vm_id, &spec.image).await?;
-            self.create_pod_resources(
-                vm_id,
-                owner_id,
-                spec,
-                &images,
-                PodIntent::Maintain,
-                PodSecrets::default(),
-            )
-            .await?;
-            self.wait_for_agent(vm_id).await?;
+        if !maintenance {
+            return self.snapshot_rpc(vm_id, &body).await;
         }
-        let result = self.snapshot_rpc(vm_id, &body).await;
-        if maintenance && let Err(err) = self.delete_pod(vm_id).await {
+        let images = self.pinned_pod_images(vm_id, &spec.image).await?;
+        self.create_pod_resources(
+            vm_id,
+            owner_id,
+            spec,
+            &images,
+            PodIntent::Maintain,
+            PodSecrets::default(),
+        )
+        .await?;
+        let result = async {
+            self.wait_for_agent(vm_id).await?;
+            self.snapshot_rpc(vm_id, &body).await
+        }
+        .await;
+        if let Err(err) = self.delete_pod(vm_id).await {
             tracing::warn!(vm = %vm_id, %err, "maintenance pod delete failed");
         }
         result
     }
 
-    pub async fn destroy(&self, vm_id: &Uuid) {
+    pub async fn destroy(&self, vm_id: &Uuid) -> ApiResult<()> {
         let dp = DeleteParams::default();
-        let what = [
+        warn_delete_failures(
+            vm_id,
+            [(
+                "legacy egress policy",
+                self.cnps().delete(&pod_name(vm_id), &dp).await.map(|_| ()),
+            )],
+        );
+        let results = [
             (
                 "pod",
                 self.pods().delete(&pod_name(vm_id), &dp).await.map(|_| ()),
@@ -1126,18 +1196,31 @@ impl K8sProvisioner {
                     .map(|_| ()),
             ),
             (
-                "vm data claim",
+                "data claim",
                 self.pvcs()
                     .delete(&data_claim_name(vm_id), &dp)
                     .await
                     .map(|_| ()),
             ),
-            (
-                "legacy egress policy",
-                self.cnps().delete(&pod_name(vm_id), &dp).await.map(|_| ()),
-            ),
         ];
-        warn_delete_failures(vm_id, what);
+        let failure = results.iter().find_map(|(kind, result)| {
+            result
+                .as_ref()
+                .err()
+                .filter(|err| !is_not_found(err))
+                .map(|err| (*kind, err.to_string()))
+        });
+        warn_delete_failures(vm_id, results);
+        match failure {
+            Some((kind, err)) => Err(ApiError::new(
+                axum::http::StatusCode::BAD_GATEWAY,
+                format!(
+                    "deleting the vm's {kind} failed ({err}); the vm was kept so the delete can be \
+                     retried"
+                ),
+            )),
+            None => Ok(()),
+        }
     }
 
     async fn agent_rpc(
@@ -1521,6 +1604,7 @@ impl K8sProvisioner {
                 }
                 Event::InitDone => {
                     self.gc_orphans(&db, &init_batch).await;
+                    self.sweep_claims(&db).await;
                     self.sweep_rows_without_pods(&db, &init_batch).await;
                     fail_stale_clones(&db).await;
                 }
@@ -1635,22 +1719,96 @@ impl K8sProvisioner {
                 ),
             ],
         );
+        if self.mark_claim_orphaned(vm_id).await {
+            tracing::warn!(vm = %vm_id, claim = data_claim_name(vm_id), "orphan data claim kept; delete it once its data is confirmed unwanted");
+        }
+    }
+
+    async fn mark_claim_orphaned(&self, vm_id: &Uuid) -> bool {
         let patch = json!({
             "metadata": {
                 "annotations": { ORPHANED_ANNOTATION: kletka_types::time::now().to_string() }
             }
         });
-        let name = data_claim_name(vm_id);
         match self
             .pvcs()
-            .patch(&name, &PatchParams::default(), &Patch::Merge(&patch))
+            .patch(
+                &data_claim_name(vm_id),
+                &PatchParams::default(),
+                &Patch::Merge(&patch),
+            )
             .await
         {
-            Ok(_) => {
-                tracing::warn!(vm = %vm_id, claim = %name, "orphan data claim kept; delete it once its data is confirmed unwanted")
+            Ok(_) => true,
+            Err(err) if is_not_found(&err) => false,
+            Err(err) => {
+                tracing::warn!(vm = %vm_id, %err, "orphan claim annotation failed");
+                false
             }
-            Err(err) if is_not_found(&err) => {}
-            Err(err) => tracing::warn!(vm = %vm_id, %err, "orphan claim annotation failed"),
+        }
+    }
+
+    async fn sweep_claims(&self, db: &sqlx::AnyPool) {
+        let selector = format!("{COMPONENT_LABEL}={COMPONENT_VM}");
+        let claims = match self
+            .pvcs()
+            .list(&ListParams::default().labels(&selector))
+            .await
+        {
+            Ok(list) => list,
+            Err(err) => {
+                tracing::warn!(%err, "data claim sweep: list failed");
+                return;
+            }
+        };
+        let now = crate::db::now();
+        for claim in claims.items {
+            let Some(vm_id) = claim
+                .labels()
+                .get(VM_ID_LABEL)
+                .and_then(|value| value.parse::<Uuid>().ok())
+            else {
+                continue;
+            };
+            if let Some(deleting) = claim
+                .metadata
+                .deletion_timestamp
+                .as_ref()
+                .map(|time| time.0.as_second())
+            {
+                if now.saturating_sub(deleting) >= CLAIM_DELETE_GRACE_SECS {
+                    tracing::warn!(
+                        vm = %vm_id,
+                        claim = claim.name_any(),
+                        "data claim is stuck terminating; look for a pod that cannot exit or a \
+                         volume that cannot detach"
+                    );
+                }
+                continue;
+            }
+            let row: Option<(String,)> =
+                match crate::db::query_as("SELECT id FROM vms WHERE id = ?")
+                    .bind(vm_id.to_string())
+                    .fetch_optional(db)
+                    .await
+                {
+                    Ok(row) => row,
+                    Err(err) => {
+                        tracing::warn!(vm = %vm_id, %err, "data claim sweep: row lookup failed");
+                        continue;
+                    }
+                };
+            if row.is_none()
+                && !claim.annotations().contains_key(ORPHANED_ANNOTATION)
+                && self.mark_claim_orphaned(&vm_id).await
+            {
+                tracing::warn!(
+                    vm = %vm_id,
+                    claim = claim.name_any(),
+                    "orphan data claim without a pod kept; delete it once its data is confirmed \
+                     unwanted"
+                );
+            }
         }
     }
 
@@ -1931,11 +2089,13 @@ mod tests {
 
         let resources = container.resources.as_ref().unwrap();
         let requests = resources.requests.as_ref().unwrap();
-        assert_eq!(requests["cpu"].0, "2");
-        assert_eq!(requests["memory"].0, "1280Mi");
+        let limits = resources.limits.as_ref().unwrap();
+        assert_eq!(requests["cpu"].0, "1000m");
+        assert_eq!(limits["cpu"].0, "2");
+        assert_eq!(requests["memory"].0, "1382Mi");
+        assert_eq!(limits["memory"].0, "1382Mi");
         assert_eq!(requests[KVM_RESOURCE].0, "1");
         assert_eq!(requests[TUN_RESOURCE].0, "1");
-        assert_eq!(resources.limits.as_ref().unwrap()["memory"].0, "1280Mi");
 
         let volumes = pod_spec.volumes.unwrap();
         assert_eq!(
@@ -2369,5 +2529,239 @@ mod tests {
         assert!(env.iter().any(|value| {
             value.name == "KLETKA_VM_AUTOSTART" && value.value.as_deref() == Some("false")
         }));
+    }
+
+    fn pod_resources(
+        config: &K8sConfig,
+        vcpu: usize,
+        memory_mib: usize,
+    ) -> (String, String, String, String) {
+        let mut vm = spec();
+        vm.vcpu = vcpu;
+        vm.memory_mib = memory_mib;
+        let pod = build_pod(
+            config,
+            &Uuid::new_v4(),
+            &Uuid::new_v4(),
+            &vm,
+            "kletka-vm-agent:dev",
+            "g:1",
+            PodIntent::Start,
+        );
+        let resources = pod.spec.unwrap().containers[0].resources.take().unwrap();
+        let (requests, limits) = (resources.requests.unwrap(), resources.limits.unwrap());
+        (
+            requests["cpu"].0.clone(),
+            limits["cpu"].0.clone(),
+            requests["memory"].0.clone(),
+            limits["memory"].0.clone(),
+        )
+    }
+
+    #[test]
+    fn pod_reserves_a_cpu_fraction_per_vcpu_and_limits_at_the_vcpu_count() {
+        assert_eq!(cpu_request_millis(1, 2), 500);
+        assert_eq!(cpu_request_millis(3, 4), 750);
+        assert_eq!(cpu_request_millis(5, 0), 5000);
+
+        let overcommitted = K8sConfig {
+            cpu_overcommit: 4,
+            ..config()
+        };
+        assert_eq!(
+            pod_resources(&overcommitted, 3, 1024).0,
+            "750m",
+            "requests are what the scheduler reserves"
+        );
+        assert_eq!(pod_resources(&overcommitted, 3, 1024).1, "3");
+
+        let pinned = K8sConfig {
+            cpu_overcommit: 1,
+            ..config()
+        };
+        assert_eq!(pod_resources(&pinned, 3, 1024).0, "3000m");
+    }
+
+    #[test]
+    fn pod_memory_stays_guaranteed_with_an_overhead_that_scales_with_the_guest() {
+        assert_eq!(pod_memory_mib(&config(), 1024), 1382);
+        assert_eq!(pod_memory_mib(&config(), 8192), 9267);
+
+        let flat = K8sConfig {
+            memory_overhead_percent: 0,
+            ..config()
+        };
+        assert_eq!(pod_memory_mib(&flat, 8192), 8448);
+
+        let (request_cpu, _, request_memory, limit_memory) = pod_resources(&config(), 2, 8192);
+        assert_eq!(request_memory, "9267Mi");
+        assert_eq!(limit_memory, request_memory, "memory stays guaranteed qos");
+        assert_eq!(request_cpu, "1000m");
+    }
+
+    #[test]
+    fn maintenance_pods_expire_on_a_deadline() {
+        let maintenance = build_pod(
+            &config(),
+            &Uuid::new_v4(),
+            &Uuid::new_v4(),
+            &spec(),
+            "kletka-vm-agent:dev",
+            "g:1",
+            PodIntent::Maintain,
+        );
+        assert_eq!(
+            maintenance.spec.unwrap().active_deadline_seconds,
+            Some(MAINTENANCE_POD_DEADLINE_SECS)
+        );
+        for intent in [PodIntent::Create, PodIntent::Start, PodIntent::Rebase] {
+            let pod = build_pod(
+                &config(),
+                &Uuid::new_v4(),
+                &Uuid::new_v4(),
+                &spec(),
+                "kletka-vm-agent:dev",
+                "g:1",
+                intent,
+            );
+            assert_eq!(pod.spec.unwrap().active_deadline_seconds, None);
+        }
+    }
+
+    fn fake_cluster(
+        delete_status: impl Fn(&str) -> u16 + Send + Sync + 'static,
+    ) -> (kube::Client, Arc<std::sync::Mutex<Vec<String>>>) {
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&deleted);
+        let client = kube::Client::new(
+            tower::service_fn(move |req: axum::http::Request<kube::client::Body>| {
+                let path = req.uri().path().to_string();
+                recorder.lock().unwrap().push(path.clone());
+                let code = delete_status(&path);
+                let body = serde_json::json!({
+                    "apiVersion": "v1",
+                    "kind": "Status",
+                    "status": if code == 200 { "Success" } else { "Failure" },
+                    "reason": if code == 404 { "NotFound" } else { "InternalError" },
+                    "code": code,
+                    "message": "fake cluster",
+                });
+                async move {
+                    Ok::<_, tower::BoxError>(
+                        axum::http::Response::builder()
+                            .status(code)
+                            .header("content-type", "application/json")
+                            .body(kube::client::Body::from(serde_json::to_vec(&body).unwrap()))
+                            .unwrap(),
+                    )
+                }
+            }),
+            "kletka-vms".to_string(),
+        );
+        (client, deleted)
+    }
+
+    #[tokio::test]
+    async fn destroy_treats_missing_cluster_objects_as_success() {
+        let (client, _) = fake_cluster(|_| 404);
+        let provisioner = K8sProvisioner::for_tests_with_client(config(), client);
+        provisioner.destroy(&Uuid::new_v4()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn destroy_reports_a_failed_claim_delete_after_trying_everything() {
+        let (client, deleted) = fake_cluster(|path| {
+            if path.contains("/persistentvolumeclaims/") {
+                500
+            } else {
+                200
+            }
+        });
+        let provisioner = K8sProvisioner::for_tests_with_client(config(), client);
+        let vm_id = Uuid::new_v4();
+        let err = provisioner.destroy(&vm_id).await.unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::BAD_GATEWAY);
+        assert!(err.message.contains("data claim"), "{err}");
+        assert!(err.message.contains("retried"), "{err}");
+
+        let deleted = deleted.lock().unwrap().clone();
+        for suffix in [
+            "pods/",
+            "secrets/",
+            "persistentvolumeclaims/",
+            "ciliumnetworkpolicies/",
+        ] {
+            assert!(
+                deleted.iter().any(|path| path.contains(suffix)),
+                "delete of {suffix} was not attempted: {deleted:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn destroy_ignores_a_failed_legacy_egress_policy_delete() {
+        let (client, _) = fake_cluster(|path| {
+            if path.contains("ciliumnetworkpolicies/") {
+                500
+            } else {
+                200
+            }
+        });
+        let provisioner = K8sProvisioner::for_tests_with_client(config(), client);
+        provisioner.destroy(&Uuid::new_v4()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_vm_survives_a_destroy_the_cluster_could_not_finish() {
+        let (mut state, _guard) = crate::testing::test_state().await;
+        let app = crate::router(state.clone());
+        let (token, owner) = crate::testing::signup(&app, "destroy-retry@example.com").await;
+        let vm_id = Uuid::new_v4();
+        crate::db::query(
+            "INSERT INTO vms (id, namespace_id, created_by, name, image, vcpu, memory_mib, disk_mib, \
+             nat, status, assigned_node, created_at) \
+             VALUES (?, ?, ?, 'kept', 'default', 2, 512, 2048, 1, 'stopped', 'vm-x', 0)",
+        )
+        .bind(vm_id.to_string())
+        .bind(&owner)
+        .bind(&owner)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        let destroy = || {
+            crate::testing::json_req(
+                "DELETE",
+                &format!("/v1/vms/{vm_id}"),
+                Some(&token),
+                serde_json::json!({}),
+            )
+        };
+        let status_of = async || -> Option<String> {
+            crate::db::query_as::<(String,)>("SELECT status FROM vms WHERE id = ?")
+                .bind(vm_id.to_string())
+                .fetch_optional(&state.db)
+                .await
+                .unwrap()
+                .map(|(status,)| status)
+        };
+
+        let (client, _) = fake_cluster(|path| {
+            if path.contains("/persistentvolumeclaims/") {
+                500
+            } else {
+                200
+            }
+        });
+        state.provisioner = Arc::new(K8sProvisioner::for_tests_with_client(config(), client));
+        let app = crate::router(state.clone());
+        let (status, body) = crate::testing::call(app, destroy()).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(status_of().await, Some("stopped".to_string()));
+
+        state.provisioner = Arc::new(K8sProvisioner::for_tests(config()));
+        let app = crate::router(state.clone());
+        let (status, body) = crate::testing::call(app, destroy()).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(status_of().await, None);
     }
 }

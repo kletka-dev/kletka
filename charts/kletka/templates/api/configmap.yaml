@@ -32,6 +32,8 @@
   "KLETKA_VM_TAINT" .Values.vms.taintKey
   "KLETKA_VM_DISK_SLACK_MIB" (toString .Values.vms.diskSlackMib)
   "KLETKA_VM_MEMORY_OVERHEAD_MIB" (toString .Values.vms.memoryOverheadMib)
+  "KLETKA_VM_MEMORY_OVERHEAD_PERCENT" (toString (int .Values.vms.memoryOverheadPercent))
+  "KLETKA_VM_CPU_OVERCOMMIT" (toString (int .Values.vms.cpuOvercommit))
   "KLETKA_IDLE_TIMEOUT_SECS" (toString (int .Values.vms.idleTimeoutSecs))
   "KLETKA_AUDIT_RETENTION_DAYS" (toString (int .Values.api.audit.retentionDays))
   "KLETKA_TRUST_FORWARDED_FOR" (toString (or .Values.api.audit.trustForwardedFor .Values.api.ingress.enabled))
@@ -53,6 +55,12 @@
 {{- end }}
 {{- if not (has .Values.api.namespaces.creation (list "everyone" "admins")) }}
 {{- fail "api.namespaces.creation must be 'everyone' or 'admins'" }}
+{{- end }}
+{{- if lt (int .Values.vms.cpuOvercommit) 1 }}
+{{- fail "vms.cpuOvercommit must be at least 1" }}
+{{- end }}
+{{- if lt (int .Values.vms.memoryOverheadPercent) 0 }}
+{{- fail "vms.memoryOverheadPercent cannot be negative" }}
 {{- end }}
 {{- if .Values.api.database.external }}
 {{- $_ := unset $config "KLETKA_DATABASE_URL" }}

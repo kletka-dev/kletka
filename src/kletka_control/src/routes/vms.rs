@@ -500,12 +500,12 @@ pub(crate) async fn destroy_internal(
     }
     let vm_id = vm.uuid()?;
 
+    state.provisioner.destroy(&vm_id).await?;
     crate::db::query("DELETE FROM vms WHERE id = ?")
         .bind(vm_id.to_string())
         .execute(&state.db)
         .await?;
-    state.provisioner.destroy(&vm_id).await;
-    tracing::info!(vm = %vm.name, "destroyed (k8s objects deleted)");
+    tracing::info!(vm = %vm.name, "destroyed");
     audit::record(
         &state.db,
         Event::user(user.user_id, "vm.destroy", meta).for_vm(&vm),

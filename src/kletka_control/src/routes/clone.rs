@@ -225,23 +225,42 @@ async fn copy_disk(state: &AppState, job: &CloneJob) -> ApiResult<u64> {
 }
 
 async fn rollback_clone(state: &AppState, job: &CloneJob, why: &str) {
-    let rolled =
-        crate::db::query("DELETE FROM vms WHERE id = ? AND status IN ('cloning', 'failed')")
-            .bind(job.dest_id.to_string())
-            .execute(&state.db)
-            .await
-            .map(|result| result.rows_affected())
-            .unwrap_or(0);
-    if rolled == 0 {
+    let claimed = crate::db::query(
+        "UPDATE vms SET status = 'failed' WHERE id = ? AND status IN ('cloning', 'failed')",
+    )
+    .bind(job.dest_id.to_string())
+    .execute(&state.db)
+    .await
+    .map(|result| result.rows_affected())
+    .unwrap_or(0);
+    if claimed == 0 {
         return;
     }
-    state.provisioner.destroy(&job.dest_id).await;
+    let released = match state.provisioner.destroy(&job.dest_id).await {
+        Ok(()) => {
+            crate::db::query("DELETE FROM vms WHERE id = ? AND status = 'failed'")
+                .bind(job.dest_id.to_string())
+                .execute(&state.db)
+                .await
+                .map(|result| result.rows_affected())
+                .unwrap_or(0)
+                > 0
+        }
+        Err(err) => {
+            tracing::warn!(
+                vm = %job.dest_id,
+                %err,
+                "clone rollback could not release the target's storage; it stays as a failed vm"
+            );
+            false
+        }
+    };
     audit::record(
         &state.db,
         Event::user(job.actor, "vm.clone", &job.meta)
             .vm(job.dest_id.to_string(), &job.dest_name)
             .namespace(job.namespace_id)
-            .detail(serde_json::json!({ "denied": why }))
+            .detail(serde_json::json!({ "denied": why, "released": released }))
             .denied(),
     )
     .await;

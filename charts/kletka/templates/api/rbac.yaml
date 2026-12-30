@@ -27,7 +27,7 @@ rules:
     verbs: ["create", "get", "delete"]
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
-    verbs: ["create", "get", "delete", "patch"]
+    verbs: ["create", "get", "list", "delete", "patch"]
   - apiGroups: ["cilium.io"]
     resources: ["ciliumnetworkpolicies"]
     verbs: ["get", "list", "delete"]
